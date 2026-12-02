@@ -7,7 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use local_email_client::{dot_unstuff, is_downloaded, parse_uidl, save_eml, summarize};
+use local_email_client::{
+    MAX_LITERAL, check_credentials, dot_unstuff, imap_quote, is_downloaded, literal_len,
+    parse_uidl, save_eml, summarize,
+};
 
 const PLAIN: &[u8] = include_bytes!("fixtures/plain.eml");
 const MULTIPART: &[u8] = include_bytes!("fixtures/multipart_alternative.eml");
@@ -390,4 +393,54 @@ fn second_fetch_skips_messages_already_saved() {
             "ghi789.eml".to_string()
         ]
     );
+}
+
+// IMAP literal sizes, credential line breaks, and IMAP quoting.
+
+#[test]
+fn literal_len_accepts_zero_and_the_exact_cap() {
+    assert_eq!(literal_len("* 1 FETCH (BODY[] {0}\r\n"), Ok(Some(0)));
+    assert_eq!(
+        literal_len(&format!("* 1 FETCH (BODY[] {{{MAX_LITERAL}}}\r\n")),
+        Ok(Some(MAX_LITERAL))
+    );
+}
+
+#[test]
+fn literal_len_refuses_one_byte_past_the_cap() {
+    let line = format!("* 1 FETCH (BODY[] {{{}}}\r\n", MAX_LITERAL + 1);
+    assert!(literal_len(&line).is_err());
+}
+
+#[test]
+fn literal_len_refuses_a_huge_number_without_panicking() {
+    assert!(literal_len("* 1 FETCH (BODY[] {99999999999999999999999999}\r\n").is_err());
+}
+
+#[test]
+fn literal_len_treats_non_numeric_braces_as_not_a_literal() {
+    assert_eq!(literal_len("* 1 FETCH (BODY[] {abc}\r\n"), Ok(None));
+}
+
+#[test]
+fn literal_len_is_none_without_a_trailing_literal() {
+    assert_eq!(literal_len("* OK done\r\n"), Ok(None));
+    assert_eq!(literal_len("* 1 FETCH (UID 5)\r\n"), Ok(None));
+}
+
+#[test]
+fn check_credentials_refuses_a_lone_carriage_return_in_the_password() {
+    let err = check_credentials("me@example.com", "pw\r").unwrap_err();
+    assert!(err.contains("Password"), "{err}");
+}
+
+#[test]
+fn check_credentials_allows_a_tab() {
+    assert!(check_credentials("me\tuser", "pa\tss").is_ok());
+}
+
+#[test]
+fn imap_quote_escapes_mixed_quotes_and_backslashes() {
+    assert_eq!(imap_quote(r#"a"b\c"#), r#""a\"b\\c""#);
+    assert_eq!(imap_quote(r#"\""#), r#""\\\"""#);
 }
