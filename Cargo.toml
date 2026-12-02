@@ -1,0 +1,26 @@
+[package]
+name = "local-email-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+
+[dependencies]
+# The rune UI framework from GitHub (not the unrelated crates.io "rune"), pinned to one rev.
+rune = { git = "https://github.com/anomalyco/rune", rev = "187ba3760e7ad9e072d6341fc1116f374998755f", default-features = false, features = ["metal-backend", "embedded-fonts", "accessibility", "native-file-dialog"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+mail-parser = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Cargo ignores [patch] from git dependencies, so rune's own patches are repeated here, same rev.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "187ba3760e7ad9e072d6341fc1116f374998755f" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "187ba3760e7ad9e072d6341fc1116f374998755f" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "187ba3760e7ad9e072d6341fc1116f374998755f" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "187ba3760e7ad9e072d6341fc1116f374998755f" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "187ba3760e7ad9e072d6341fc1116f374998755f" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "187ba3760e7ad9e072d6341fc1116f374998755f" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "187ba3760e7ad9e072d6341fc1116f374998755f" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "187ba3760e7ad9e072d6341fc1116f374998755f" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "187ba3760e7ad9e072d6341fc1116f374998755f" }
