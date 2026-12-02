@@ -39,6 +39,8 @@ pub struct Form {
     password: TextEdit,
     folder: Option<PathBuf>,
     error: Option<String>,
+    /// A password save is in flight; further adds are ignored.
+    saving: bool,
 }
 
 impl Default for Form {
@@ -53,6 +55,7 @@ impl Default for Form {
             password: TextEdit::new(""),
             folder: None,
             error: None,
+            saving: false,
         }
     }
 }
@@ -164,6 +167,9 @@ impl State {
 
     fn add_account(&mut self) {
         let f = &mut self.form;
+        if f.saving {
+            return;
+        }
         let get = |e: &TextEdit| e.text.trim().to_string();
         let (name, email, host, username, password) = (get(&f.name), get(&f.email), get(&f.host), get(&f.username), f.password.text.to_string());
         let missing = [("display name", &name), ("email", &email), ("host", &host), ("username", &username), ("password", &password)]
@@ -182,6 +188,10 @@ impl State {
             f.error = Some("Please choose a download folder.".into());
             return;
         };
+        if self.accounts.iter().any(|a| a.cfg.protocol == f.protocol && a.cfg.email.eq_ignore_ascii_case(&email)) {
+            f.error = Some(format!("A {} account for {email} already exists.", f.protocol.name()));
+            return;
+        }
         let cfg = Account { name, email, protocol: f.protocol, host, port, username, folder, last_sync: None, total: None };
         // Save the password first; the account is only added once that succeeds.
         // Headless, the credential store is in memory, so saving inline is fine.
@@ -193,17 +203,20 @@ impl State {
             }
         };
         f.error = Some("Saving password…".into());
+        f.saving = true;
         let spawned = rune::task::spawn("save-password", move || {
             let res = save_password(&cfg, &password);
             h.update(move |s, _| s.finish_add(cfg, password, res));
         });
         if let Err(e) = spawned {
             self.form.error = Some(format!("Could not save password: {e}"));
+            self.form.saving = false;
         }
     }
 
     fn finish_add(&mut self, cfg: Account, password: String, res: Result<(), String>) {
         if let Err(e) = res {
+            self.form.saving = false;
             self.form.error = Some(e);
             return;
         }
@@ -323,7 +336,7 @@ fn sidebar(s: &State, k: &Ink) -> El {
     if let Some(e) = &f.error {
         form = form.child(text(e.clone()).font(type_::BODY).color(rune::oklch(0.65, 0.2, 25.0)));
     }
-    form = form.child(k.button("btn-add-account", "Add account", true).w_full().on_press(|s: &mut State| s.add_account()));
+    form = form.child(k.button("btn-add-account", if f.saving { "Saving…" } else { "Add account" }, !f.saving).w_full().on_press(|s: &mut State| s.add_account()));
     side.child(form)
 }
 
