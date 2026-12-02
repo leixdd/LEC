@@ -289,8 +289,20 @@ fn send(s: &mut Tls, cmd: &str) -> Result<(), String> {
     w.write_all(cmd.as_bytes()).and_then(|_| w.write_all(b"\r\n")).and_then(|_| w.flush()).map_err(|e| format!("Write failed: {e}"))
 }
 
+/// Rejects a username or password containing CR, LF or NUL, which would let it inject
+/// extra POP3 or IMAP commands.
+pub fn check_credentials(username: &str, password: &str) -> Result<(), String> {
+    for (what, v) in [("Username", username), ("Password", password)] {
+        if v.contains(['\r', '\n', '\0']) {
+            return Err(format!("{what} must not contain line breaks or NUL characters."));
+        }
+    }
+    Ok(())
+}
+
 /// Downloads every message of `acct` not already in its folder, calling `on` as it goes.
 pub fn fetch(acct: &Account, password: &str, on: &mut dyn FnMut(Event)) -> Result<(), String> {
+    check_credentials(&acct.username, password)?;
     let mut s = connect(&acct.host, acct.port)?;
     match acct.protocol {
         Protocol::Pop3 => pop3(&mut s, acct, password, on),
@@ -345,6 +357,19 @@ struct ImapResp {
     literals: Vec<Vec<u8>>,
 }
 
+/// Largest IMAP literal accepted (100 MB); a bigger one is refused before allocating.
+pub const MAX_LITERAL: usize = 100 * 1024 * 1024;
+
+/// The size of the literal a response line announces with a trailing `{N}`, if any.
+/// Errs when `N` is too large or not a number.
+pub fn literal_len(line: &str) -> Result<Option<usize>, String> {
+    let Some((_, n)) = line.trim_end().strip_suffix('}').and_then(|l| l.rsplit_once('{')) else { return Ok(None) };
+    match n.parse::<usize>() {
+        Ok(n) if n <= MAX_LITERAL => Ok(Some(n)),
+        _ => Err(format!("Server sent an oversized or invalid literal {{{n}}} (limit {MAX_LITERAL} bytes)")),
+    }
+}
+
 fn imap_cmd(s: &mut Tls, tag: &mut u32, cmd: &str) -> Result<ImapResp, String> {
     *tag += 1;
     let t = format!("a{tag}");
@@ -353,7 +378,7 @@ fn imap_cmd(s: &mut Tls, tag: &mut u32, cmd: &str) -> Result<ImapResp, String> {
     loop {
         let mut line = String::from_utf8_lossy(&read_line(s)?).into_owned();
         // A line ending `{N}` is followed by N literal bytes, then the rest of the line.
-        while let Some(n) = line.trim_end().strip_suffix('}').and_then(|l| l.rsplit_once('{')).and_then(|(_, n)| n.parse::<usize>().ok()) {
+        while let Some(n) = literal_len(&line)? {
             let mut lit = vec![0; n];
             s.read_exact(&mut lit).map_err(|e| format!("Read failed: {e}"))?;
             resp.literals.push(lit);
@@ -367,7 +392,8 @@ fn imap_cmd(s: &mut Tls, tag: &mut u32, cmd: &str) -> Result<ImapResp, String> {
     }
 }
 
-fn quote(s: &str) -> String {
+/// An IMAP quoted string, escaping `\` and `"`.
+pub fn imap_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
@@ -377,7 +403,7 @@ fn imap(s: &mut Tls, acct: &Account, password: &str, on: &mut dyn FnMut(Event)) 
         return Err(format!("Server greeting: {}", greeting.trim_end()));
     }
     let mut tag = 0;
-    imap_cmd(s, &mut tag, &format!("LOGIN {} {}", quote(&acct.username), quote(password))).map_err(|e| format!("Login failed: {e}"))?;
+    imap_cmd(s, &mut tag, &format!("LOGIN {} {}", imap_quote(&acct.username), imap_quote(password))).map_err(|e| format!("Login failed: {e}"))?;
     imap_cmd(s, &mut tag, "SELECT INBOX")?;
     let search = imap_cmd(s, &mut tag, "UID SEARCH ALL")?;
     let uids: Vec<u32> = search
@@ -399,4 +425,51 @@ fn imap(s: &mut Tls, acct: &Account, password: &str, on: &mut dyn FnMut(Event)) 
     }
     imap_cmd(s, &mut tag, "LOGOUT").ok();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_len_parses_and_caps() {
+        assert_eq!(literal_len("* 1 FETCH (UID 5 BODY[] {342}\r\n"), Ok(Some(342)));
+        assert_eq!(literal_len("* SEARCH 1 2 3\r\n"), Ok(None));
+        assert_eq!(literal_len(&format!("* 1 FETCH (BODY[] {{{MAX_LITERAL}}}\r\n")), Ok(Some(MAX_LITERAL)));
+        assert!(literal_len(&format!("* 1 FETCH (BODY[] {{{}}}\r\n", MAX_LITERAL + 1)).is_err());
+        assert!(literal_len("* 1 FETCH (BODY[] {99999999999999999999999}\r\n").is_err());
+        assert!(literal_len("* 1 FETCH (BODY[] {abc}\r\n").is_err());
+    }
+
+    #[test]
+    fn credentials_with_line_breaks_or_nul_are_rejected() {
+        assert!(check_credentials("me@gmail.com", "app password").is_ok());
+        for bad in ["a\r\nQUIT", "a\nb", "a\rb", "a\0b"] {
+            assert!(check_credentials(bad, "pw").is_err(), "username {bad:?}");
+            assert!(check_credentials("me", bad).is_err(), "password {bad:?}");
+        }
+    }
+
+    #[test]
+    fn fetch_refuses_bad_credentials_before_connecting() {
+        let acct = Account {
+            name: "t".into(),
+            email: "t@example.invalid".into(),
+            protocol: Protocol::Imap,
+            host: "example.invalid".into(),
+            port: 993,
+            username: "me".into(),
+            folder: std::env::temp_dir(),
+            last_sync: None,
+            total: None,
+        };
+        let err = fetch(&acct, "pw\r\na2 LOGOUT", &mut |_| {}).unwrap_err();
+        assert!(err.contains("Password"), "{err}");
+    }
+
+    #[test]
+    fn imap_quote_escapes_quotes_and_backslashes() {
+        assert_eq!(imap_quote("plain"), "\"plain\"");
+        assert_eq!(imap_quote(r#"a"b\c"#), r#""a\"b\\c""#);
+    }
 }

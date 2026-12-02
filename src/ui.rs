@@ -180,6 +180,10 @@ impl State {
             f.error = Some(format!("Please fill in the {k}."));
             return;
         }
+        if let Err(e) = crate::check_credentials(&username, &password) {
+            f.error = Some(e);
+            return;
+        }
         let Ok(port) = get(&f.port).parse::<u16>() else {
             f.error = Some("Port must be a number.".into());
             return;
