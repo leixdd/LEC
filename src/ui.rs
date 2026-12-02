@@ -74,6 +74,10 @@ fn init() -> State {
 
 impl State {
     fn save_config(&mut self) {
+        // Headless runs (tests, snapshots) never touch the user's real config.
+        if rune::is_headless() {
+            return;
+        }
         let cfgs: Vec<Account> = self.accounts.iter().map(|a| a.cfg.clone()).collect();
         if let Err(e) = save_accounts(&config_path(), &cfgs) {
             self.form.error = Some(format!("Could not save config: {e}"));
@@ -83,6 +87,10 @@ impl State {
     /// Loads the folder (first time) and fetches account `i` on a background thread.
     /// `password` is used directly when given (a just-added account), else read from the keychain.
     fn start_fetch(&mut self, i: usize, password: Option<String>) {
+        // Headless runs never go to the network.
+        if rune::is_headless() {
+            return;
+        }
         let Some(h) = self.handle.clone() else { return };
         let a = &mut self.accounts[i];
         if a.fetching {
@@ -175,26 +183,36 @@ impl State {
             return;
         };
         let cfg = Account { name, email, protocol: f.protocol, host, port, username, folder, last_sync: None, total: None };
-        *f = Form::default();
-        self.accounts.push(AccountView::new(cfg.clone()));
+        // Save the password first; the account is only added once that succeeds.
+        // Headless, the credential store is in memory, so saving inline is fine.
+        let h = match &self.handle {
+            Some(h) if !rune::is_headless() => h.clone(),
+            _ => {
+                let res = save_password(&cfg, &password);
+                return self.finish_add(cfg, password, res);
+            }
+        };
+        f.error = Some("Saving password…".into());
+        let spawned = rune::task::spawn("save-password", move || {
+            let res = save_password(&cfg, &password);
+            h.update(move |s, _| s.finish_add(cfg, password, res));
+        });
+        if let Err(e) = spawned {
+            self.form.error = Some(format!("Could not save password: {e}"));
+        }
+    }
+
+    fn finish_add(&mut self, cfg: Account, password: String, res: Result<(), String>) {
+        if let Err(e) = res {
+            self.form.error = Some(e);
+            return;
+        }
+        self.form = Form::default();
+        self.accounts.push(AccountView::new(cfg));
         let i = self.accounts.len() - 1;
         self.selected = Some(i);
         self.save_config();
-        let Some(h) = self.handle.clone() else { return };
-        self.accounts[i].status = "Saving password…".into();
-        let spawned = rune::task::spawn(format!("password-{i}"), move || {
-            let res = save_password(&cfg, &password);
-            h.update(move |s, _| match res {
-                Ok(()) => s.start_fetch(i, Some(password)),
-                Err(e) => {
-                    s.accounts[i].status = "Error".into();
-                    s.accounts[i].error = Some(e);
-                }
-            });
-        });
-        if let Err(e) = spawned {
-            self.accounts[i].error = Some(format!("Could not save password: {e}"));
-        }
+        self.start_fetch(i, Some(password));
     }
 }
 
