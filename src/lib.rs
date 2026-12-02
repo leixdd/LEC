@@ -361,12 +361,15 @@ struct ImapResp {
 pub const MAX_LITERAL: usize = 100 * 1024 * 1024;
 
 /// The size of the literal a response line announces with a trailing `{N}`, if any.
-/// Errs when `N` is too large or not a number.
+/// Braces holding anything but digits are not a literal. Errs when `N` is over [`MAX_LITERAL`].
 pub fn literal_len(line: &str) -> Result<Option<usize>, String> {
     let Some((_, n)) = line.trim_end().strip_suffix('}').and_then(|l| l.rsplit_once('{')) else { return Ok(None) };
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
+    }
     match n.parse::<usize>() {
         Ok(n) if n <= MAX_LITERAL => Ok(Some(n)),
-        _ => Err(format!("Server sent an oversized or invalid literal {{{n}}} (limit {MAX_LITERAL} bytes)")),
+        _ => Err(format!("Server sent an oversized literal {{{n}}} (limit {MAX_LITERAL} bytes)")),
     }
 }
 
@@ -438,7 +441,7 @@ mod tests {
         assert_eq!(literal_len(&format!("* 1 FETCH (BODY[] {{{MAX_LITERAL}}}\r\n")), Ok(Some(MAX_LITERAL)));
         assert!(literal_len(&format!("* 1 FETCH (BODY[] {{{}}}\r\n", MAX_LITERAL + 1)).is_err());
         assert!(literal_len("* 1 FETCH (BODY[] {99999999999999999999999}\r\n").is_err());
-        assert!(literal_len("* 1 FETCH (BODY[] {abc}\r\n").is_err());
+        assert_eq!(literal_len("* OK [ALERT] see {abc}\r\n"), Ok(None));
     }
 
     #[test]
