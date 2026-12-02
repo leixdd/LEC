@@ -1,0 +1,12 @@
+From: Build Bot <bot@example.com>
+To: Lei <lei@example.net>
+Subject: Dot-stuffed test
+Date: Tue, 1 Dec 2026 10:00:00 +0000
+Message-ID: <retr-1@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=us-ascii
+
+Log output follows:
+..leading dot line, stored as two dots on the wire
+...three dots on the wire, meaning two dots in the message
+.

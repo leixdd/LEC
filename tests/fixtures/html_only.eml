@@ -1,0 +1,24 @@
+From: Shop <orders@example.com>
+To: Lei <lei@example.net>
+Subject: Your order has shipped
+Date: Mon, 30 Nov 2026 18:45:00 +0000
+Message-ID: <html-1@example.com>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+  body { color: red; font-family: sans-serif; }
+</style>
+<script>var trackingId = "tracker-9931";</script>
+</head>
+<body>
+<h1>Order shipped</h1>
+<p>Hello Lei, your order <b>#4821</b> is on its way.</p>
+<p>Tom &amp; Jerry bundle, qty 2.<br>Arrives Friday.</p>
+<p><a href="https://example.com/track/4821">Track your parcel</a></p>
+</body>
+</html>

@@ -1,0 +1,22 @@
+From: Newsletter <news@example.com>
+To: Lei <lei@example.net>
+Subject: Weekly digest
+Date: Wed, 2 Dec 2026 07:30:00 +0000
+Message-ID: <multi-1@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="BOUNDARY-alt-42"
+
+--BOUNDARY-alt-42
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+Plain text version of the weekly digest.
+Three items this week.
+
+--BOUNDARY-alt-42
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+<html><body><h1>HTML version</h1><p>Three items this week.</p></body></html>
+
+--BOUNDARY-alt-42--
