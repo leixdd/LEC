@@ -13,6 +13,8 @@ mail-parser = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
+# statvfs for the Settings › Storage disk numbers (already in the lock file via other crates).
+libc = "0.2.191"
 
 # Cargo ignores [patch] from git dependencies, so rune's own patches are repeated here, same rev.
 [patch.crates-io]

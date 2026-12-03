@@ -644,6 +644,96 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+// ---------- Storage ----------
+
+/// Space on one volume, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Disk {
+    pub total: u64,
+    pub used: u64,
+    /// Free for this user (what Finder calls available).
+    pub free: u64,
+}
+
+/// The volume holding `path`, from `statvfs`.
+pub fn disk_space(path: &Path) -> std::io::Result<Disk> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `c` is a valid NUL-terminated path and `st` is written by statvfs before we read it.
+    if unsafe { libc::statvfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: statvfs returned 0, so it filled `st`.
+    let st = unsafe { st.assume_init() };
+    let block = st.f_frsize as u64;
+    let total = st.f_blocks as u64 * block;
+    Ok(Disk { total, used: total.saturating_sub(st.f_bfree as u64 * block), free: st.f_bavail as u64 * block })
+}
+
+/// Disk and database sizes for Settings › Storage.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StorageInfo {
+    /// The database file; `None` for an in-memory database.
+    pub path: Option<PathBuf>,
+    /// On-disk sizes of the database, its `-wal` and its `-shm` file (0 when missing).
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub shm_bytes: u64,
+    pub page_size: u64,
+    pub page_count: u64,
+    pub freelist_count: u64,
+    /// The volume holding the database (the home volume for an in-memory one).
+    pub disk: Option<Disk>,
+}
+
+impl StorageInfo {
+    pub fn file_bytes(&self) -> u64 {
+        self.db_bytes + self.wal_bytes + self.shm_bytes
+    }
+    pub fn allocated(&self) -> u64 {
+        self.page_count * self.page_size
+    }
+    pub fn used(&self) -> u64 {
+        self.page_count.saturating_sub(self.freelist_count) * self.page_size
+    }
+    pub fn reclaimable(&self) -> u64 {
+        self.freelist_count * self.page_size
+    }
+}
+
+pub fn is_memory(loc: &str) -> bool {
+    loc.starts_with("file:") && loc.contains("mode=memory")
+}
+
+/// Measures the database at `loc` and the volume it lives on. Opens its own connection, so it
+/// can run on any thread.
+pub fn storage_info(loc: &str) -> Result<StorageInfo> {
+    let conn = open(loc)?;
+    let pragma = |name: &str| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0)).map(|v| v.max(0) as u64);
+    let mut info = StorageInfo {
+        page_size: pragma("page_size")?,
+        page_count: pragma("page_count")?,
+        freelist_count: pragma("freelist_count")?,
+        ..StorageInfo::default()
+    };
+    let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    let volume = if is_memory(loc) {
+        std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+    } else {
+        let path = PathBuf::from(loc);
+        let side = |ext: &str| PathBuf::from(format!("{loc}-{ext}"));
+        info.db_bytes = size(&path);
+        info.wal_bytes = size(&side("wal"));
+        info.shm_bytes = size(&side("shm"));
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        info.path = Some(path);
+        dir
+    };
+    info.disk = disk_space(&volume).ok();
+    Ok(info)
+}
+
 /// Seconds to add to a UTC time to get local time, as of now.
 pub fn utc_offset(conn: &Connection) -> Result<i64> {
     conn.query_row("SELECT unixepoch('now', 'localtime') - unixepoch('now')", [], |r| r.get(0))

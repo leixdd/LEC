@@ -89,6 +89,23 @@ fn fmt_date(d: &mail_parser::DateTime) -> String {
 }
 
 /// Formats a Unix time as `YYYY-MM-DD HH:MM UTC`.
+/// A byte count in decimal units, as Finder shows sizes: `999 B`, `1.0 KB`, `12.3 MB`, `494.4 GB`.
+pub fn fmt_bytes(n: u64) -> String {
+    if n < 1000 {
+        return format!("{n} B");
+    }
+    let mut div = 1000.0;
+    for unit in ["KB", "MB", "GB"] {
+        // The unit whose one-decimal value stays under 1000 after rounding.
+        let v = n as f64 / div;
+        if (v * 10.0).round() < 10_000.0 {
+            return format!("{v:.1} {unit}");
+        }
+        div *= 1000.0;
+    }
+    format!("{:.1} TB", n as f64 / div)
+}
+
 pub fn fmt_unix(secs: i64) -> String {
     format!("{} UTC", fmt_date(&mail_parser::DateTime::from_timestamp(secs)))
 }
@@ -542,6 +559,20 @@ mod tests {
         assert_eq!(ok.lines[0].split_whitespace().count(), 200_002);
         // Any other command keeps the 1 MB line cap.
         assert!(oversized(imap_read(&mut io::Cursor::new(resp.as_bytes()), "a3", "SELECT", MAX_LINE, MAX_RESPONSE)));
+    }
+
+    #[test]
+    fn fmt_bytes_picks_the_unit_at_each_boundary() {
+        assert_eq!(fmt_bytes(0), "0 B");
+        assert_eq!(fmt_bytes(999), "999 B");
+        assert_eq!(fmt_bytes(1000), "1.0 KB");
+        assert_eq!(fmt_bytes(1_500), "1.5 KB");
+        assert_eq!(fmt_bytes(999_949), "999.9 KB");
+        assert_eq!(fmt_bytes(999_950), "1.0 MB"); // would round to 1000.0 KB
+        assert_eq!(fmt_bytes(12_345_678), "12.3 MB");
+        assert_eq!(fmt_bytes(1_000_000_000), "1.0 GB");
+        assert_eq!(fmt_bytes(494_384_795_648), "494.4 GB");
+        assert_eq!(fmt_bytes(2_000_000_000_000), "2.0 TB");
     }
 
     #[test]

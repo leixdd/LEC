@@ -415,3 +415,45 @@ fn top_senders_and_settings() {
     db::set_setting(&conn, "sort", "newest").unwrap();
     assert_eq!(db::get_setting(&conn, "sort").unwrap().as_deref(), Some("newest"));
 }
+
+#[test]
+fn storage_info_measures_the_file_its_wal_and_pages() {
+    let dir = Scratch::new("storage");
+    let loc = dir.0.join("mail.db").to_str().unwrap().to_string();
+    let conn = db::open(&loc).unwrap();
+    let id = db::insert_account(&conn, &account("a@example.com", Protocol::Imap, &dir.0.join("mail"))).unwrap();
+    for n in 0..50 {
+        let d = Derived { message_id: format!("<{n}@x>"), subject: "x".repeat(2000), ..Default::default() };
+        db::insert_derived(&conn, id, &n.to_string(), &dir.0.join(format!("mail/{n}.eml")), &d).unwrap();
+    }
+    // While `conn` is open the WAL and shared-memory files exist next to the database.
+    let info = db::storage_info(&loc).unwrap();
+    assert_eq!(info.path.as_deref(), Some(dir.0.join("mail.db").as_path()));
+    assert!(info.db_bytes > 0);
+    assert!(info.wal_bytes > 0, "WAL mode writes a -wal file");
+    assert!(info.shm_bytes > 0);
+    assert_eq!(info.file_bytes(), info.db_bytes + info.wal_bytes + info.shm_bytes);
+    assert!(info.page_size > 0 && info.page_count > 0);
+    assert!(info.used() <= info.allocated());
+    assert_eq!(info.used() + info.reclaimable(), info.allocated());
+    let disk = info.disk.unwrap();
+    assert!(disk.total > 0 && disk.used <= disk.total && disk.free <= disk.total);
+
+    // Deleting rows leaves free pages: reclaimable space, still allocated.
+    conn.execute("DELETE FROM messages", []).unwrap();
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    let after = db::storage_info(&loc).unwrap();
+    assert!(after.freelist_count > 0);
+    assert!(after.used() < after.allocated());
+    assert_eq!(after.wal_bytes, 0, "a truncating checkpoint empties the WAL");
+}
+
+#[test]
+fn storage_info_on_memory_has_no_file_but_counts_pages() {
+    let loc = db::memory_location();
+    let _keep = db::open(&loc).unwrap();
+    let info = db::storage_info(&loc).unwrap();
+    assert_eq!(info.path, None);
+    assert_eq!(info.file_bytes(), 0);
+    assert!(info.page_count > 0 && info.used() <= info.allocated());
+}
