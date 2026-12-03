@@ -6,7 +6,8 @@ rust-version = "1.99.1"
 
 [dependencies]
 # The rune UI framework from GitHub (not the unrelated crates.io "rune"), pinned to one rev.
-rune = { git = "https://github.com/anomalyco/rune", rev = "187ba3760e7ad9e072d6341fc1116f374998755f", default-features = false, features = ["metal-backend", "embedded-fonts", "accessibility", "native-file-dialog"] }
+# `tooling` keeps --tree/--snap/--scene in release builds, so the bundled app can be checked headless.
+rune = { git = "https://github.com/anomalyco/rune", rev = "187ba3760e7ad9e072d6341fc1116f374998755f", default-features = false, features = ["metal-backend", "embedded-fonts", "accessibility", "native-file-dialog", "tooling"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 mail-parser = "0.11"
