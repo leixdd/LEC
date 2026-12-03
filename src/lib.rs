@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+mod derive;
 mod ui;
+pub use derive::{Bounce, Derived, derive, detect_bounce, detect_code};
 pub use ui::{State, app};
 
 // ---------- POP3 parsing ----------

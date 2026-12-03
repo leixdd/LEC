@@ -1,0 +1,9 @@
+From: relay@example.net
+To: lei@example.net
+Subject: Undelivered Mail Returned to Sender
+Date: Tue, 1 Dec 2026 09:30:00 +0000
+Message-ID: <relay-1@example.net>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Your message was returned.
