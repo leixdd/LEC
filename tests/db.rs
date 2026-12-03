@@ -172,6 +172,30 @@ fn dedupe_by_uid_and_by_message_id() {
 }
 
 #[test]
+fn a_message_id_duplicate_becomes_a_hidden_row_and_is_not_parsed_again() {
+    let s = Scratch::new("hiddendup");
+    let folder = s.0.join("mail");
+    let conn = s.db();
+    let mut a = account("me@example.com", Protocol::Imap, &folder);
+    a.id = db::insert_account(&conn, &a).unwrap();
+    let raw = eml("same@x", "a@example.com", "Twice", "Tue, 1 Dec 2026 10:00:00 +0000", "body");
+    let first = save_eml(&folder, "1", &raw).unwrap();
+    let second = save_eml(&folder, "2", &raw).unwrap();
+    assert_eq!(db::reconcile(&conn, &a).unwrap(), 2, "both files are parsed once");
+    let (rows, total) = db::query(&conn, &Query { account: a.id, ..Query::default() }).unwrap();
+    assert_eq!((rows.len(), total), (1, 1), "the duplicate is hidden from lists and counts");
+    let (deleted, message_id): (bool, String) = conn
+        .query_row("SELECT deleted, message_id FROM messages WHERE uid = '2'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert!(deleted && message_id.is_empty());
+    assert!(db::has_uid(&conn, a.id, "2").unwrap(), "the fetch skip check sees the hidden row");
+    db::refresh_stats(&conn, a.id).unwrap();
+    assert_eq!(db::stats(&conn, a.id).unwrap().downloaded, 1);
+    assert_eq!(db::reconcile(&conn, &a).unwrap(), 0, "the next reconcile parses nothing");
+    assert!(first.is_file() && second.is_file(), "no file is deleted");
+}
+
+#[test]
 fn a_soft_deleted_message_is_never_downloaded_again() {
     let s = Scratch::new("softdelete");
     let folder = s.0.join("mail");

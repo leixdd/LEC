@@ -234,18 +234,36 @@ pub fn has_uid(conn: &Connection, account: i64, uid: &str) -> Result<bool> {
         .map(|r| r.is_some())
 }
 
-/// Inserts a row with precomputed fields. Returns false when it was a duplicate (same
-/// uid, path or Message-ID in this account) and nothing was inserted.
+/// Inserts a row with precomputed fields. Returns true when a new visible message was
+/// added, false for a duplicate:
+/// - same uid or path: nothing is inserted;
+/// - same Message-ID under another uid: a hidden row (deleted, empty Message-ID) is inserted
+///   for this uid and path, so the file is never downloaded or parsed again.
 pub fn insert_derived(conn: &Connection, account: i64, uid: &str, path: &Path, d: &derive::Derived) -> Result<bool> {
+    if insert_row(conn, account, uid, path, d, &d.message_id, false)? {
+        return Ok(true);
+    }
+    let taken: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE (account_id = ?1 AND uid = ?2) OR path = ?3)",
+        params![account, uid, path.to_string_lossy()],
+        |r| r.get(0),
+    )?;
+    if !taken && !d.message_id.is_empty() {
+        insert_row(conn, account, uid, path, d, "", true)?;
+    }
+    Ok(false)
+}
+
+fn insert_row(conn: &Connection, account: i64, uid: &str, path: &Path, d: &derive::Derived, message_id: &str, deleted: bool) -> Result<bool> {
     let n = conn.execute(
         "INSERT OR IGNORE INTO messages(account_id, uid, path, message_id, from_name, from_addr, to_addr, subject, preview, ts,
-            is_bounce, bounce_recipient, bounce_reason, code, code_expires_at, has_attachment, search_text)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            is_bounce, bounce_recipient, bounce_reason, code, code_expires_at, has_attachment, search_text, deleted)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             account,
             uid,
             path.to_string_lossy(),
-            d.message_id,
+            message_id,
             d.from_name,
             d.from_addr,
             d.to_addr,
@@ -259,6 +277,7 @@ pub fn insert_derived(conn: &Connection, account: i64, uid: &str, path: &Path, d
             d.code_expires_at,
             d.has_attachment,
             d.search_text,
+            deleted,
         ],
     )?;
     Ok(n == 1)
@@ -271,25 +290,25 @@ pub fn insert_message(conn: &Connection, account: i64, uid: &str, path: &Path, r
 
 /// Imports every `.eml` in the account's folder that has no row yet (first migration, or a
 /// crash between saving a file and inserting it). Files are only read. Returns how many
-/// rows were added.
+/// files were parsed; each gets a row (hidden when it duplicates another message), so a
+/// later run parses none of them again.
 pub fn reconcile(conn: &Connection, a: &Account) -> Result<usize> {
     let Ok(dir) = std::fs::read_dir(&a.folder) else { return Ok(0) };
     let known: HashSet<String> = {
         let mut st = conn.prepare("SELECT path FROM messages")?;
         st.query_map([], |r| r.get(0))?.collect::<Result<_>>()?
     };
-    let mut added = 0;
+    let mut parsed = 0;
     for path in dir.flatten().map(|e| e.path()) {
         let Some(uid) = path.file_name().and_then(|n| n.to_str()).and_then(crate::uid_from_file_name) else { continue };
         if known.contains(path.to_string_lossy().as_ref()) {
             continue;
         }
         let Ok(raw) = std::fs::read(&path) else { continue };
-        if insert_message(conn, a.id, &uid, &path, &raw)? {
-            added += 1;
-        }
+        insert_message(conn, a.id, &uid, &path, &raw)?;
+        parsed += 1;
     }
-    Ok(added)
+    Ok(parsed)
 }
 
 /// Records the outcome of a fetch. `server_total` and `last_sync` are kept when `None`.
