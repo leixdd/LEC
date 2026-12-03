@@ -656,6 +656,8 @@ pub struct Disk {
 }
 
 /// The volume holding `path`, from `statvfs`.
+// The statvfs field types differ by platform (u32 block counts on macOS), hence the casts.
+#[allow(clippy::unnecessary_cast)]
 pub fn disk_space(path: &Path) -> std::io::Result<Disk> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
