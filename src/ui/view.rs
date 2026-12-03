@@ -679,7 +679,7 @@ fn accounts_page(s: &State, p: &Pal) -> El {
             Some(Err(m)) => actions = actions.child(text(m.clone()).key(format!("smtp-msg-{id}")).font(SMALL).color(p.error).grow(1.0).wrap()),
             None => actions = actions.child(el().grow(1.0)),
         }
-        card = card.child(actions.child(p.button(&format!("btn-smtp-save-{id}"), "Save", true).on_press(move |s: &mut State| s.save_smtp(i))));
+        card = card.child(actions.child(p.button(&format!("btn-smtp-save-{id}"), "Save", true).on_press_tx(move |s: &mut State, tx| s.save_smtp(i, Some(tx)))));
         page = page.child(card);
     }
     page

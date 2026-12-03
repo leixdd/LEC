@@ -1053,8 +1053,9 @@ impl State {
         }
     }
 
-    /// Saves one account's outgoing server from Settings › Accounts.
-    fn save_smtp(&mut self, i: usize) {
+    /// Saves one account's outgoing server from Settings › Accounts, focusing the field that
+    /// failed validation (when there is a `tx`).
+    fn save_smtp(&mut self, i: usize, tx: Option<&mut Tx>) {
         let Some(e) = self.smtp_edits.get(i) else { return };
         let id = e.id;
         let res = parse_smtp(&e.host.text, &e.port.text).and_then(|(host, port)| {
@@ -1063,6 +1064,12 @@ impl State {
             Ok(format!("Saved: {host}:{port} ({})", e.security.label()))
         });
         let ok = res.is_ok();
+        if let (Err(_), Some(tx)) = (&res, tx)
+            && parse_smtp(&e.host.text, &e.port.text).is_err()
+        {
+            let field = if parse_smtp(&e.host.text, "1").is_err() { "host" } else { "port" };
+            tx.focus(format!("smtp-{field}-{id}"), true);
+        }
         if let Some(e) = self.smtp_edits.get_mut(i) {
             e.msg = Some(res);
         }
@@ -1748,15 +1755,15 @@ mod tests {
         assert_eq!(s.smtp_edits.len(), 1);
         assert_eq!(&*s.smtp_edits[0].host.text, "smtp.example.net");
         s.smtp_edits[0].host = TextEdit::new("");
-        s.save_smtp(0);
+        s.save_smtp(0, None);
         assert!(matches!(&s.smtp_edits[0].msg, Some(Err(_))));
         s.smtp_edits[0].host = TextEdit::new("mail.example.net");
         s.smtp_edits[0].port = TextEdit::new("0");
-        s.save_smtp(0);
+        s.save_smtp(0, None);
         assert!(matches!(&s.smtp_edits[0].msg, Some(Err(_))));
         s.set_smtp_security(0, Security::StartTls);
         s.smtp_edits[0].port = TextEdit::new("587");
-        s.save_smtp(0);
+        s.save_smtp(0, None);
         assert!(matches!(&s.smtp_edits[0].msg, Some(Ok(_))));
         let cfg = &s.accounts[0].cfg;
         assert_eq!((cfg.smtp_host.as_str(), cfg.smtp_port, cfg.smtp_security), ("mail.example.net", 587, Security::StartTls));
