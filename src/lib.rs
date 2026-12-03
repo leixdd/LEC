@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub mod db;
 mod derive;
 mod ui;
 pub use derive::{Bounce, Derived, derive, detect_bounce, detect_code};
@@ -83,14 +84,6 @@ pub fn summarize(raw: &[u8]) -> Summary {
     }
 }
 
-/// Seconds since the epoch of a message's Date header, for sorting (0 if missing).
-pub fn timestamp(raw: &[u8]) -> i64 {
-    mail_parser::MessageParser::default()
-        .parse_headers(raw)
-        .and_then(|m| m.date().map(|d| d.to_timestamp()))
-        .unwrap_or(0)
-}
-
 fn fmt_date(d: &mail_parser::DateTime) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", d.year, d.month, d.day, d.hour, d.minute)
 }
@@ -132,29 +125,22 @@ pub fn is_downloaded(dir: &Path, id: &str) -> bool {
     dir.join(file_name(id)).is_file()
 }
 
-/// A message on disk, ready to list.
-#[derive(Clone, Debug)]
-pub struct Msg {
-    pub path: PathBuf,
-    pub ts: i64,
-    pub summary: Summary,
-}
-
-impl Msg {
-    pub fn read(path: PathBuf, raw: &[u8]) -> Msg {
-        Msg { ts: timestamp(raw), summary: summarize(raw), path }
+/// The message id a `.eml` file name encodes (the inverse of the name [`save_eml`] gives).
+pub fn uid_from_file_name(name: &str) -> Option<String> {
+    let stem = name.strip_suffix(".eml")?.as_bytes();
+    let mut out = Vec::with_capacity(stem.len());
+    let mut i = 0;
+    while i < stem.len() {
+        if stem[i] == b'_' {
+            let hex = std::str::from_utf8(stem.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(stem[i]);
+            i += 1;
+        }
     }
-}
-
-/// Every `.eml` already in `dir`.
-pub fn load_folder(dir: &Path) -> Vec<Msg> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "eml"))
-        .filter_map(|p| std::fs::read(&p).ok().map(|raw| Msg::read(p, &raw)))
-        .collect()
+    String::from_utf8(out).ok()
 }
 
 // ---------- Accounts ----------
@@ -186,9 +172,12 @@ impl Protocol {
     }
 }
 
-/// Saved account settings. The password is never stored here; see [`save_password`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// An account's settings, as stored in the `accounts` table. The password lives in the
+/// Keychain under `service`; see [`save_password`].
+#[derive(Clone, Debug, PartialEq)]
 pub struct Account {
+    /// Row id; 0 before the account is saved.
+    pub id: i64,
     pub name: String,
     pub email: String,
     pub protocol: Protocol,
@@ -196,16 +185,14 @@ pub struct Account {
     pub port: u16,
     pub username: String,
     pub folder: PathBuf,
-    #[serde(default)]
-    pub last_sync: Option<i64>,
-    #[serde(default)]
-    pub total: Option<usize>,
+    /// Keychain service name for the password.
+    pub service: String,
 }
 
 impl Account {
-    /// Keychain service name for this account's password.
-    pub fn service(&self) -> String {
-        format!("local-email-client:{}:{}@{}:{}", self.protocol.name(), self.username, self.host, self.port)
+    /// The Keychain service name for these settings (the format used since the first release).
+    pub fn service_for(protocol: Protocol, username: &str, host: &str, port: u16) -> String {
+        format!("local-email-client:{}:{username}@{host}:{port}", protocol.name())
     }
 }
 
@@ -218,26 +205,15 @@ pub fn config_path() -> PathBuf {
     home.join("Library/Application Support/local-email-client/accounts.json")
 }
 
-pub fn load_accounts(path: &Path) -> Vec<Account> {
-    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
-}
-
-pub fn save_accounts(path: &Path, accounts: &[Account]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, serde_json::to_vec_pretty(accounts).map_err(io::Error::other)?)
-}
-
 /// Stores the password in the system credential store (the macOS Keychain). Blocks.
 pub fn save_password(acct: &Account, password: &str) -> Result<(), String> {
     rune::credentials::Credentials::system()
-        .write(&acct.service(), &acct.username, password.as_bytes())
+        .write(&acct.service, &acct.username, password.as_bytes())
         .map_err(|e| format!("Could not save password: {e}"))
 }
 
 pub fn load_password(acct: &Account) -> Result<String, String> {
-    match rune::credentials::Credentials::system().read(&acct.service()) {
+    match rune::credentials::Credentials::system().read(&acct.service) {
         Ok(Some(c)) => Ok(String::from_utf8_lossy(c.secret()).into_owned()),
         Ok(None) => Err("No saved password for this account".into()),
         Err(e) => Err(format!("Could not read password: {e}")),
@@ -250,8 +226,8 @@ pub fn load_password(acct: &Account) -> Result<String, String> {
 pub enum Event {
     /// Messages on the server.
     Total(usize),
-    /// A newly downloaded message.
-    Saved(Msg),
+    /// A newly downloaded message, already saved to `path`.
+    Saved { uid: String, path: PathBuf, raw: Vec<u8> },
 }
 
 type Tls = BufReader<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>;
@@ -302,13 +278,14 @@ pub fn check_credentials(username: &str, password: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Downloads every message of `acct` not already in its folder, calling `on` as it goes.
-pub fn fetch(acct: &Account, password: &str, on: &mut dyn FnMut(Event)) -> Result<(), String> {
+/// Downloads every message of `acct` for which `skip(uid)` is false, saving each to the
+/// account folder and calling `on` as it goes.
+pub fn fetch(acct: &Account, password: &str, skip: &dyn Fn(&str) -> bool, on: &mut dyn FnMut(Event)) -> Result<(), String> {
     check_credentials(&acct.username, password)?;
     let mut s = connect(&acct.host, acct.port)?;
     match acct.protocol {
-        Protocol::Pop3 => pop3(&mut s, acct, password, on),
-        Protocol::Imap => imap(&mut s, acct, password, on),
+        Protocol::Pop3 => pop3(&mut s, acct, password, skip, on),
+        Protocol::Imap => imap(&mut s, acct, password, skip, on),
     }
 }
 
@@ -329,7 +306,7 @@ fn pop3_multi(s: &mut Tls) -> Result<Vec<u8>, String> {
     }
 }
 
-fn pop3(s: &mut Tls, acct: &Account, password: &str, on: &mut dyn FnMut(Event)) -> Result<(), String> {
+fn pop3(s: &mut Tls, acct: &Account, password: &str, skip: &dyn Fn(&str) -> bool, on: &mut dyn FnMut(Event)) -> Result<(), String> {
     pop3_ok(s, "Server greeting")?;
     send(s, &format!("USER {}", acct.username))?;
     pop3_ok(s, "Login failed")?;
@@ -340,14 +317,14 @@ fn pop3(s: &mut Tls, acct: &Account, password: &str, on: &mut dyn FnMut(Event)) 
     let list = parse_uidl(&String::from_utf8_lossy(&pop3_multi(s)?));
     on(Event::Total(list.len()));
     for (n, uid) in list {
-        if is_downloaded(&acct.folder, &uid) {
+        if skip(&uid) {
             continue;
         }
         send(s, &format!("RETR {n}"))?;
         pop3_ok(s, "RETR failed")?;
         let raw = dot_unstuff(&pop3_multi(s)?);
         let path = save_eml(&acct.folder, &uid, &raw).map_err(|e| format!("Save failed: {e}"))?;
-        on(Event::Saved(Msg::read(path, &raw)));
+        on(Event::Saved { uid, path, raw });
     }
     send(s, "QUIT").ok();
     Ok(())
@@ -402,7 +379,7 @@ pub fn imap_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn imap(s: &mut Tls, acct: &Account, password: &str, on: &mut dyn FnMut(Event)) -> Result<(), String> {
+fn imap(s: &mut Tls, acct: &Account, password: &str, skip: &dyn Fn(&str) -> bool, on: &mut dyn FnMut(Event)) -> Result<(), String> {
     let greeting = String::from_utf8_lossy(&read_line(s)?).into_owned();
     if !greeting.starts_with("* OK") {
         return Err(format!("Server greeting: {}", greeting.trim_end()));
@@ -420,13 +397,13 @@ fn imap(s: &mut Tls, acct: &Account, password: &str, on: &mut dyn FnMut(Event)) 
     on(Event::Total(uids.len()));
     for uid in uids {
         let id = uid.to_string();
-        if is_downloaded(&acct.folder, &id) {
+        if skip(&id) {
             continue;
         }
         let resp = imap_cmd(s, &mut tag, &format!("UID FETCH {uid} BODY.PEEK[]"))?;
         let Some(raw) = resp.literals.into_iter().max_by_key(Vec::len) else { continue };
         let path = save_eml(&acct.folder, &id, &raw).map_err(|e| format!("Save failed: {e}"))?;
-        on(Event::Saved(Msg::read(path, &raw)));
+        on(Event::Saved { uid: id, path, raw });
     }
     imap_cmd(s, &mut tag, "LOGOUT").ok();
     Ok(())
@@ -458,6 +435,7 @@ mod tests {
     #[test]
     fn fetch_refuses_bad_credentials_before_connecting() {
         let acct = Account {
+            id: 0,
             name: "t".into(),
             email: "t@example.invalid".into(),
             protocol: Protocol::Imap,
@@ -465,10 +443,9 @@ mod tests {
             port: 993,
             username: "me".into(),
             folder: std::env::temp_dir(),
-            last_sync: None,
-            total: None,
+            service: String::new(),
         };
-        let err = fetch(&acct, "pw\r\na2 LOGOUT", &mut |_| {}).unwrap_err();
+        let err = fetch(&acct, "pw\r\na2 LOGOUT", &|_| false, &mut |_| {}).unwrap_err();
         assert!(err.contains("Password"), "{err}");
     }
 

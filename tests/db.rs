@@ -1,0 +1,371 @@
+//! SQLite store: schema and migration, dedupe, soft delete, the stats job and queries.
+//! Each test uses its own temp database file.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use local_email_client::db::{self, DateRange, Query, Sort, View};
+use local_email_client::{Account, Derived, Protocol, is_downloaded, save_eml};
+use rusqlite::Connection;
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("lec-db-test-{name}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Scratch(path)
+    }
+    fn db(&self) -> Connection {
+        db::open(self.0.join("mail.db").to_str().unwrap()).unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn account(email: &str, protocol: Protocol, folder: &Path) -> Account {
+    Account {
+        id: 0,
+        name: email.into(),
+        email: email.into(),
+        protocol,
+        host: "imap.example.com".into(),
+        port: protocol.default_port(),
+        username: email.into(),
+        folder: folder.into(),
+        service: Account::service_for(protocol, email, "imap.example.com", protocol.default_port()),
+    }
+}
+
+fn eml(message_id: &str, from: &str, subject: &str, date: &str, body: &str) -> Vec<u8> {
+    format!("From: {from}\r\nTo: me@example.com\r\nSubject: {subject}\r\nDate: {date}\r\nMessage-ID: <{message_id}>\r\n\r\n{body}\r\n").into_bytes()
+}
+
+/// A row with only the fields the query tests need.
+fn row(n: i64, from_name: &str, from_addr: &str, subject: &str, ts: i64) -> Derived {
+    Derived {
+        message_id: format!("<m{n}@example.com>"),
+        from_name: from_name.into(),
+        from_addr: from_addr.into(),
+        subject: subject.into(),
+        preview: format!("preview {n}"),
+        ts,
+        search_text: format!("{from_name} {from_addr} {subject} preview {n}").to_lowercase(),
+        ..Derived::default()
+    }
+}
+
+fn ids(conn: &Connection, q: &Query) -> Vec<String> {
+    let (rows, _) = db::query(conn, q).unwrap();
+    rows.into_iter().map(|r| r.subject).collect()
+}
+
+// ---------- Schema and migration ----------
+
+#[test]
+fn schema_is_created_with_its_version_and_tables() {
+    let s = Scratch::new("schema");
+    let conn = s.db();
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert_eq!(version, 1);
+    for table in ["accounts", "account_stats", "messages", "settings"] {
+        let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1, "missing table {table}");
+    }
+    let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
+    assert_eq!(mode, "wal");
+    // Reopening keeps the data and does not recreate the schema.
+    db::set_setting(&conn, "view", "unread").unwrap();
+    drop(conn);
+    assert_eq!(db::get_setting(&s.db(), "view").unwrap().as_deref(), Some("unread"));
+}
+
+#[test]
+fn accounts_json_is_imported_once_and_kept() {
+    let s = Scratch::new("import");
+    let json = s.0.join("accounts.json");
+    fs::write(
+        &json,
+        r#"[
+          {"name":"Work","email":"me@work.example","protocol":"Imap","host":"imap.gmail.com","port":993,
+           "username":"me@work.example","folder":"/tmp/work","last_sync":1790000000,"total":42},
+          {"name":"Home","email":"me@home.example","protocol":"Pop3","host":"pop.gmail.com","port":995,
+           "username":"me@home.example","folder":"/tmp/home"}
+        ]"#,
+    )
+    .unwrap();
+    let conn = s.db();
+    assert_eq!(db::import_accounts_json(&conn, &json).unwrap(), 2);
+    assert!(json.is_file(), "accounts.json must be kept");
+    let list = db::accounts(&conn).unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].service, "local-email-client:IMAP:me@work.example@imap.gmail.com:993");
+    assert_eq!(list[1].protocol, Protocol::Pop3);
+    let st = db::stats(&conn, list[0].id).unwrap();
+    assert_eq!((st.server_total, st.last_sync), (Some(42), Some(1_790_000_000)));
+    // Not imported again once the table has accounts.
+    assert_eq!(db::import_accounts_json(&conn, &json).unwrap(), 0);
+    assert_eq!(db::accounts(&conn).unwrap().len(), 2);
+}
+
+#[test]
+fn a_broken_accounts_json_is_an_error_not_an_empty_start() {
+    let s = Scratch::new("badjson");
+    let json = s.0.join("accounts.json");
+    fs::write(&json, "not json").unwrap();
+    assert!(db::import_accounts_json(&s.db(), &json).is_err());
+}
+
+#[test]
+fn email_and_protocol_are_unique_ignoring_case() {
+    let s = Scratch::new("unique");
+    let conn = s.db();
+    db::insert_account(&conn, &account("Me@Example.com", Protocol::Imap, &s.0)).unwrap();
+    assert!(db::insert_account(&conn, &account("me@example.com", Protocol::Imap, &s.0)).is_err());
+    assert!(db::insert_account(&conn, &account("me@example.com", Protocol::Pop3, &s.0)).is_ok());
+}
+
+#[test]
+fn reconcile_imports_existing_files_once_and_leaves_them() {
+    let s = Scratch::new("reconcile");
+    let folder = s.0.join("mail");
+    let raw = eml("a@x", "Alice <alice@example.com>", "Hello", "Tue, 1 Dec 2026 10:00:00 +0000", "Hi there");
+    let path = save_eml(&folder, "uid/1", &raw).unwrap();
+    fs::write(folder.join("notes.txt"), "not mail").unwrap();
+    let conn = s.db();
+    let mut a = account("me@example.com", Protocol::Pop3, &folder);
+    a.id = db::insert_account(&conn, &a).unwrap();
+    assert_eq!(db::reconcile(&conn, &a).unwrap(), 1);
+    assert_eq!(db::reconcile(&conn, &a).unwrap(), 0);
+    assert!(db::has_uid(&conn, a.id, "uid/1").unwrap(), "the uid is decoded from the file name");
+    assert_eq!(fs::read(&path).unwrap(), raw, "files are never changed");
+    let (rows, total) = db::query(&conn, &Query { account: a.id, ..Query::default() }).unwrap();
+    assert_eq!(total, 1);
+    assert_eq!((rows[0].from_name.as_str(), rows[0].subject.as_str()), ("Alice", "Hello"));
+}
+
+// ---------- Dedupe and soft delete ----------
+
+#[test]
+fn dedupe_by_uid_and_by_message_id() {
+    let s = Scratch::new("dedupe");
+    let conn = s.db();
+    let mut a = account("me@example.com", Protocol::Imap, &s.0);
+    a.id = db::insert_account(&conn, &a).unwrap();
+    let raw = eml("same@x", "a@example.com", "One", "Tue, 1 Dec 2026 10:00:00 +0000", "body");
+    assert!(db::insert_message(&conn, a.id, "1", &s.0.join("1.eml"), &raw).unwrap());
+    // Same uid again.
+    assert!(!db::insert_message(&conn, a.id, "1", &s.0.join("1b.eml"), &raw).unwrap());
+    // A different uid carrying the same Message-ID.
+    assert!(!db::insert_message(&conn, a.id, "2", &s.0.join("2.eml"), &raw).unwrap());
+    // Without a Message-ID, distinct uids are distinct messages.
+    let bare = b"From: a@example.com\r\nSubject: No id\r\n\r\nbody\r\n";
+    assert!(db::insert_message(&conn, a.id, "3", &s.0.join("3.eml"), bare).unwrap());
+    assert!(db::insert_message(&conn, a.id, "4", &s.0.join("4.eml"), bare).unwrap());
+    assert_eq!(db::query(&conn, &Query { account: a.id, ..Query::default() }).unwrap().1, 3);
+}
+
+#[test]
+fn a_soft_deleted_message_is_never_downloaded_again() {
+    let s = Scratch::new("softdelete");
+    let folder = s.0.join("mail");
+    let conn = s.db();
+    let mut a = account("me@example.com", Protocol::Pop3, &folder);
+    a.id = db::insert_account(&conn, &a).unwrap();
+    let raw = eml("d@x", "a@example.com", "Gone", "Tue, 1 Dec 2026 10:00:00 +0000", "body");
+    let path = save_eml(&folder, "uidl-1", &raw).unwrap();
+    db::insert_message(&conn, a.id, "uidl-1", &path, &raw).unwrap();
+    let id = db::query(&conn, &Query { account: a.id, ..Query::default() }).unwrap().0[0].id;
+    assert_eq!(db::soft_delete(&conn, id).unwrap(), a.id);
+    assert_eq!(db::query(&conn, &Query { account: a.id, ..Query::default() }).unwrap().1, 0);
+    // The fetch skip check: the row still counts, even with the file gone.
+    fs::remove_file(&path).unwrap();
+    let skip = |uid: &str| db::has_uid(&conn, a.id, uid).unwrap() || is_downloaded(&folder, uid);
+    assert!(skip("uidl-1"));
+    assert!(!skip("uidl-2"));
+    db::undelete(&conn, id).unwrap();
+    assert_eq!(db::query(&conn, &Query { account: a.id, ..Query::default() }).unwrap().1, 1);
+}
+
+// ---------- Stats ----------
+
+#[test]
+fn stats_job_counts_undeleted_messages() {
+    let s = Scratch::new("stats");
+    let conn = s.db();
+    let mut a = account("me@example.com", Protocol::Imap, &s.0);
+    a.id = db::insert_account(&conn, &a).unwrap();
+    let mut code = row(1, "Bank", "bank@example.com", "Code", 100);
+    code.code = Some("502150".into());
+    let mut bounce = row(2, "Mail Delivery System", "mailer-daemon@example.com", "Undelivered", 200);
+    bounce.bounce = Some(local_email_client::Bounce { recipient: Some("x@example.com".into()), reason: None });
+    let mut attach = row(3, "Ann", "ann@example.com", "Files", 300);
+    attach.has_attachment = true;
+    let plain = row(4, "Bob", "bob@example.com", "Hi", 400);
+    let gone = row(5, "Eve", "eve@example.com", "Deleted", 500);
+    for (uid, d) in [("1", &code), ("2", &bounce), ("3", &attach), ("4", &plain), ("5", &gone)] {
+        db::insert_derived(&conn, a.id, uid, &s.0.join(format!("{uid}.eml")), d).unwrap();
+    }
+    let (rows, _) = db::query(&conn, &Query { account: a.id, ..Query::default() }).unwrap();
+    let by_subject = |sub: &str| rows.iter().find(|r| r.subject == sub).unwrap().id;
+    db::set_read(&conn, by_subject("Hi"), true).unwrap();
+    db::set_starred(&conn, by_subject("Files"), true).unwrap();
+    db::set_starred(&conn, by_subject("Deleted"), true).unwrap();
+    db::soft_delete(&conn, by_subject("Deleted")).unwrap();
+    db::set_sync_result(&conn, a.id, Some(9), Some(1_000), Some("boom")).unwrap();
+    db::refresh_stats(&conn, a.id).unwrap();
+    let st = db::stats(&conn, a.id).unwrap();
+    assert_eq!((st.downloaded, st.unread, st.starred, st.codes, st.bounces, st.attachments), (4, 3, 1, 1, 1, 1));
+    assert_eq!((st.server_total, st.last_sync, st.last_error.as_deref()), (Some(9), Some(1_000), Some("boom")));
+    assert!(st.updated_at.is_some());
+    // A later successful sync clears the error and keeps the old total when it has none.
+    db::set_sync_result(&conn, a.id, None, Some(2_000), None).unwrap();
+    let st = db::stats(&conn, a.id).unwrap();
+    assert_eq!((st.server_total, st.last_sync, st.last_error), (Some(9), Some(2_000), None));
+}
+
+// ---------- Queries ----------
+
+/// One account with a message for every view, chip and date range. Returns (conn guard, account).
+fn fixture(s: &Scratch) -> (Connection, i64) {
+    let conn = s.db();
+    let mut a = account("me@example.com", Protocol::Imap, &s.0);
+    a.id = db::insert_account(&conn, &a).unwrap();
+    let today: i64 = conn.query_row("SELECT unixepoch('now', 'localtime', 'start of day', 'utc')", [], |r| r.get(0)).unwrap();
+    let mut today_code = row(1, "Bank", "bank@example.com", "today code", today + 60);
+    today_code.code = Some("123456".into());
+    let mut yesterday_bounce = row(2, "Mail Delivery System", "mailer-daemon@example.com", "yesterday bounce", today - 3600);
+    yesterday_bounce.bounce = Some(Default::default());
+    let mut week_attach = row(3, "ann", "ann@example.com", "week attachment", today - 3 * 86_400);
+    week_attach.has_attachment = true;
+    let old = row(4, "Zed", "zed@example.com", "old plain", today - 30 * 86_400);
+    let deleted = row(5, "Del", "del@example.com", "deleted", today + 120);
+    for (uid, d) in [("1", &today_code), ("2", &yesterday_bounce), ("3", &week_attach), ("4", &old), ("5", &deleted)] {
+        db::insert_derived(&conn, a.id, uid, &s.0.join(format!("{uid}.eml")), d).unwrap();
+    }
+    let (rows, _) = db::query(&conn, &Query { account: a.id, ..Query::default() }).unwrap();
+    let id = |sub: &str| rows.iter().find(|r| r.subject == sub).unwrap().id;
+    db::set_read(&conn, id("old plain"), true).unwrap();
+    db::set_read(&conn, id("week attachment"), true).unwrap();
+    db::set_starred(&conn, id("week attachment"), true).unwrap();
+    db::soft_delete(&conn, id("deleted")).unwrap();
+    (conn, a.id)
+}
+
+#[test]
+fn views_select_their_messages() {
+    let s = Scratch::new("views");
+    let (conn, account) = fixture(&s);
+    let q = |view| Query { account, view, ..Query::default() };
+    assert_eq!(ids(&conn, &q(View::All)), ["today code", "yesterday bounce", "week attachment", "old plain"]);
+    assert_eq!(ids(&conn, &q(View::Unread)), ["today code", "yesterday bounce"]);
+    assert_eq!(ids(&conn, &q(View::Starred)), ["week attachment"]);
+    assert_eq!(ids(&conn, &q(View::Codes)), ["today code"]);
+    assert_eq!(ids(&conn, &q(View::Bounces)), ["yesterday bounce"]);
+    assert_eq!(ids(&conn, &q(View::Attachments)), ["week attachment"]);
+    assert_eq!(db::query(&conn, &q(View::Codes)).unwrap().1, 4, "the total counts the whole account, not deleted");
+}
+
+#[test]
+fn chips_combine_with_and() {
+    let s = Scratch::new("chips");
+    let (conn, account) = fixture(&s);
+    let base = Query { account, ..Query::default() };
+    assert_eq!(ids(&conn, &Query { unread: true, ..base.clone() }), ["today code", "yesterday bounce"]);
+    assert_eq!(ids(&conn, &Query { unread: true, hide_bounces: true, ..base.clone() }), ["today code"]);
+    assert_eq!(ids(&conn, &Query { starred: true, has_attachment: true, ..base.clone() }), ["week attachment"]);
+    assert!(ids(&conn, &Query { starred: true, unread: true, ..base.clone() }).is_empty());
+    assert_eq!(ids(&conn, &Query { view: View::Unread, hide_bounces: true, ..base }), ["today code"]);
+}
+
+#[test]
+fn date_ranges_use_local_days() {
+    let s = Scratch::new("dates");
+    let (conn, account) = fixture(&s);
+    let q = |date| Query { account, date, ..Query::default() };
+    assert_eq!(ids(&conn, &q(DateRange::Today)), ["today code"]);
+    assert_eq!(ids(&conn, &q(DateRange::Yesterday)), ["yesterday bounce"]);
+    assert_eq!(ids(&conn, &q(DateRange::Last7)), ["today code", "yesterday bounce", "week attachment"]);
+    assert_eq!(ids(&conn, &q(DateRange::Any)).len(), 4);
+}
+
+#[test]
+fn each_sort_orders_rows() {
+    let s = Scratch::new("sorts");
+    let (conn, account) = fixture(&s);
+    let q = |sort| Query { account, sort, ..Query::default() };
+    assert_eq!(ids(&conn, &q(Sort::Newest)), ["today code", "yesterday bounce", "week attachment", "old plain"]);
+    assert_eq!(ids(&conn, &q(Sort::Oldest)), ["old plain", "week attachment", "yesterday bounce", "today code"]);
+    // By display name, case-insensitively: ann, Bank, Mail Delivery System, Zed.
+    assert_eq!(ids(&conn, &q(Sort::SenderAz)), ["week attachment", "today code", "yesterday bounce", "old plain"]);
+    assert_eq!(ids(&conn, &q(Sort::UnreadFirst)), ["today code", "yesterday bounce", "week attachment", "old plain"]);
+}
+
+#[test]
+fn search_words_and_operators() {
+    let s = Scratch::new("search");
+    let (conn, account) = fixture(&s);
+    let q = |search: &str| ids(&conn, &Query { account, search: search.into(), ..Query::default() });
+    assert_eq!(q("BANK"), ["today code"], "plain words are case-insensitive");
+    assert_eq!(q("from:ann"), ["week attachment"]);
+    assert_eq!(q("from:mailer-daemon@"), ["yesterday bounce"]);
+    assert_eq!(q("subject:plain"), ["old plain"]);
+    assert_eq!(q("has:code"), ["today code"]);
+    assert_eq!(q("has:attachment"), ["week attachment"]);
+    assert_eq!(q("is:unread"), ["today code", "yesterday bounce"]);
+    assert_eq!(q("is:starred"), ["week attachment"]);
+    assert_eq!(q("is:unread from:bank code"), ["today code"], "everything is ANDed");
+    assert!(q("is:starred is:unread").is_empty());
+    assert!(q("deleted").is_empty(), "deleted messages never match");
+    assert!(q("100%").is_empty(), "LIKE wildcards are literal");
+    assert_eq!(q("preview_1"), Vec::<String>::new(), "an underscore is literal too");
+}
+
+#[test]
+fn message_detail_reads_the_file_on_demand() {
+    let s = Scratch::new("detail");
+    let conn = s.db();
+    let mut a = account("me@example.com", Protocol::Imap, &s.0);
+    a.id = db::insert_account(&conn, &a).unwrap();
+    let raw = eml("c@x", "Bank <bank@example.com>", "Your code", "Tue, 1 Dec 2026 10:00:00 +0000", "Your verification code: 502150\r\nIt is valid for 10 minutes.");
+    let path = save_eml(&s.0, "7", &raw).unwrap();
+    db::insert_message(&conn, a.id, "7", &path, &raw).unwrap();
+    let id = db::query(&conn, &Query { account: a.id, ..Query::default() }).unwrap().0[0].id;
+    let d = db::message(&conn, id).unwrap().unwrap();
+    assert_eq!(d.row.code.as_deref(), Some("502150"));
+    assert_eq!(d.code_expires_at, Some(d.row.ts + 600));
+    assert!(d.body.contains("valid for 10 minutes"));
+    assert!(d.raw.starts_with("From: Bank"));
+    assert!(!d.file_missing);
+    fs::remove_file(&path).unwrap();
+    let d = db::message(&conn, id).unwrap().unwrap();
+    assert!(d.file_missing);
+    assert_eq!(d.body, d.row.preview);
+    assert!(db::message(&conn, 999).unwrap().is_none());
+}
+
+#[test]
+fn top_senders_and_settings() {
+    let s = Scratch::new("senders");
+    let conn = s.db();
+    let mut a = account("me@example.com", Protocol::Imap, &s.0);
+    a.id = db::insert_account(&conn, &a).unwrap();
+    for (n, addr) in ["a@example.com", "A@example.com", "b@example.com", "a@example.com"].into_iter().enumerate() {
+        db::insert_derived(&conn, a.id, &n.to_string(), &s.0.join(format!("{n}.eml")), &row(n as i64, "A", addr, "s", n as i64)).unwrap();
+    }
+    let top = db::top_senders(&conn, a.id, 5).unwrap();
+    assert_eq!(top.len(), 2);
+    assert_eq!(top[0].2, 3, "addresses group case-insensitively");
+    assert_eq!(top[1].1, "b@example.com");
+    assert_eq!(db::top_senders(&conn, a.id, 1).unwrap().len(), 1);
+    assert_eq!(db::get_setting(&conn, "sort").unwrap(), None);
+    db::set_setting(&conn, "sort", "oldest").unwrap();
+    db::set_setting(&conn, "sort", "newest").unwrap();
+    assert_eq!(db::get_setting(&conn, "sort").unwrap().as_deref(), Some("newest"));
+}
