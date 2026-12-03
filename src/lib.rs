@@ -374,11 +374,20 @@ pub fn literal_len(line: &str) -> Result<Option<usize>, String> {
     }
 }
 
+/// Longest line accepted in the `UID SEARCH` response, which lists every UID on one line
+/// (about 7 bytes each, so 1 MB is only ~150k messages): the whole-response cap.
+pub const MAX_SEARCH_LINE: usize = MAX_RESPONSE;
+
 fn imap_cmd(s: &mut Tls, tag: &mut u32, cmd: &str) -> Result<ImapResp, String> {
+    imap_cmd_max(s, tag, cmd, MAX_LINE)
+}
+
+/// [`imap_cmd`] with lines of up to `max_line` bytes.
+fn imap_cmd_max(s: &mut Tls, tag: &mut u32, cmd: &str, max_line: usize) -> Result<ImapResp, String> {
     *tag += 1;
     let t = format!("a{tag}");
     send(s, &format!("{t} {cmd}"))?;
-    imap_read(s, &t, cmd, MAX_LINE, MAX_RESPONSE)
+    imap_read(s, &t, cmd, max_line, MAX_RESPONSE)
 }
 
 /// Reads the response to the command tagged `t`: at most `max` bytes of lines and literals
@@ -432,7 +441,7 @@ fn imap(s: &mut Tls, acct: &Account, password: &str, skip: &dyn Fn(&str) -> bool
     let mut tag = 0;
     imap_cmd(s, &mut tag, &format!("LOGIN {} {}", imap_quote(&acct.username), imap_quote(password))).map_err(|e| format!("Login failed: {e}"))?;
     imap_cmd(s, &mut tag, "SELECT INBOX")?;
-    let search = imap_cmd(s, &mut tag, "UID SEARCH ALL")?;
+    let search = imap_cmd_max(s, &mut tag, "UID SEARCH ALL", MAX_SEARCH_LINE)?;
     let uids: Vec<u32> = search
         .lines
         .iter()
@@ -521,6 +530,18 @@ mod tests {
         // Endless untagged lines stop at the cap too.
         let mut flood = BufReader::new(Endless(b"* 1 EXISTS\r\n", 0));
         assert!(oversized(imap_read(&mut flood, "a1", "FETCH", 100, 10_000)));
+    }
+
+    #[test]
+    fn a_large_search_line_passes_but_other_long_lines_do_not() {
+        // ~1.6 MB: 200k UIDs on one line, as a big INBOX answers UID SEARCH ALL.
+        let line = format!("* SEARCH{}\r\n", " 1234567".repeat(200_000));
+        assert!(line.len() > MAX_LINE);
+        let resp = format!("{line}a3 OK SEARCH completed\r\n");
+        let ok = imap_read(&mut io::Cursor::new(resp.as_bytes()), "a3", "UID", MAX_SEARCH_LINE, MAX_RESPONSE).unwrap();
+        assert_eq!(ok.lines[0].split_whitespace().count(), 200_002);
+        // Any other command keeps the 1 MB line cap.
+        assert!(oversized(imap_read(&mut io::Cursor::new(resp.as_bytes()), "a3", "SELECT", MAX_LINE, MAX_RESPONSE)));
     }
 
     #[test]
