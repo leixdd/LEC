@@ -3,7 +3,7 @@
 use rune::tok::{Family, TextStyle};
 use rune::{Color, Cx, El, FileDialogOptions, GrowthSpec, ScrollSpec, TextEdit, col, el, row, text, text_input};
 
-use super::{DATES, Item, Provider, SORTS, State, VIEWS, fmt_clock, fmt_full_time, fmt_list_time, label_of, unix_now};
+use super::{DATES, Item, Provider, SECTIONS, SORTS, Section, State, VIEWS, fmt_clock, fmt_full_time, fmt_list_time, label_of, unix_now};
 use crate::db::View;
 
 // ---------- Theme ----------
@@ -225,6 +225,22 @@ fn sync_card(s: &State, a: &super::AccountView, p: &Pal) -> El {
             .child(text("Account settings…").font(SMALL).color(p.accent)))
 }
 
+/// The Settings gear, at the bottom of the tools rail (or of the narrow rail).
+fn gear(p: &Pal) -> El {
+    el().key("btn-settings").role("button").label("Settings").size(36.0, 36.0).center().radius(8.0).hover(p.hover)
+        .on_press(|s: &mut State| s.open_prefs())
+        .child(p.m("⚙", HEAD))
+}
+
+/// The wide layout's tools rail, left of the sidebar: quick tools at the top (none yet),
+/// Settings at the bottom.
+fn tools_rail(p: &Pal) -> El {
+    col().key("tools-rail").role("toolbar").label("Tools").w(52.0).h_full().fill(p.bg)
+        .child(p.band(p.bg))
+        .child(el().w_full().grow(1.0))
+        .child(col().w_full().px(8.0).py(10.0).child(gear(p)))
+}
+
 /// The narrow layout's icon rail.
 fn rail(s: &State, p: &Pal) -> El {
     let mut r = col().w_full().grow(1.0).min_h(0.0).px(8.0).py(10.0).gap(4.0)
@@ -238,6 +254,7 @@ fn rail(s: &State, p: &Pal) -> El {
             .on_press(move |s: &mut State| s.set_prefs(|p| p.view = v))
             .child(text(GLYPHS[i]).font(BODY).color(if on { p.accent } else { p.muted })));
     }
+    r = r.child(el().w_full().grow(1.0)).child(gear(p));
     col().key("rail").w(52.0).h_full().fill(p.side).child(p.band(p.side)).child(r)
 }
 
@@ -561,6 +578,97 @@ fn add_dialog(s: &State, p: &Pal) -> El {
         .child(p.button("btn-add-account", if f.saving { "Saving…" } else { "Add account" }, !f.saving).px(18.0).on_press(|s: &mut State| s.add_account())))
 }
 
+/// The app Settings modal: a section list on the left, the open section on the right.
+fn prefs_dialog(s: &State, p: &Pal) -> El {
+    let close: fn(&mut State) = |s| s.prefs_open = false;
+    let mut nav = col().key("settings-nav").role("tablist").label("Settings sections").w(180.0).h_full().padding(10.0).gap(2.0).fill(p.bg);
+    for (sec, id, label) in SECTIONS {
+        let on = s.section == sec;
+        nav = nav.child(row().key(format!("settings-nav-{id}")).role("tab").label(label).checked(on).w_full().h(32.0).px(10.0).radius(6.0)
+            .fill(if on { p.sel } else { p.bg }).hover(p.hover)
+            .on_press(move |s: &mut State| s.section = sec)
+            .child(text(label).font(if on { STRONG } else { BODY }).color(p.text)));
+    }
+    let page = match s.section {
+        Section::Storage => storage_page(s, p),
+    };
+    col().key("settings-dialog").role("dialog").label("Settings").w_full().max_w(760.0).h(500.0).radius(12.0).fill(p.side).border(1.0, p.line)
+        .modal(true, close)
+        .child(row().w_full().px(16.0).py(10.0).gap(8.0).child(p.t("Settings", HEAD).grow(1.0)).child(close_button(p, "btn-settings-dialog-close", close)))
+        .child(el().w_full().h(1.0).fill(p.line))
+        .child(row().w_full().grow(1.0).min_h(0.0)
+            .child(nav)
+            .child(el().w(1.0).h_full().fill(p.line))
+            .child(col().grow(1.0).min_w(0.0).h_full().scroll(ScrollSpec { stick_bottom: false }).child(page)))
+}
+
+/// A share bar: `part` of `whole`, in the accent over the line colour.
+fn bar(p: &Pal, key: &str, label: String, part: u64, whole: u64) -> El {
+    let f = if whole == 0 { 0.0 } else { (part as f64 / whole as f64).clamp(0.0, 1.0) as f32 };
+    let mut b = row().key(key).role("progressbar").label(label).w_full().h(8.0).radius(4.0).fill(p.line);
+    if f > 0.0 {
+        b = b.child(el().grow(f).h_full().radius(4.0).fill(p.accent));
+    }
+    if f < 1.0 {
+        b = b.child(el().grow(1.0 - f).h_full());
+    }
+    b
+}
+
+fn storage_page(s: &State, p: &Pal) -> El {
+    use crate::fmt_bytes;
+    let refresh = p.button("btn-storage-refresh", "Refresh", false);
+    let loading = s.storage.is_none();
+    let head = row().w_full().gap(8.0)
+        .child(p.t("Storage", HEAD).grow(1.0))
+        .child(if loading { refresh.disabled(true) } else { refresh.on_press(|s: &mut State| s.refresh_storage()) });
+    let mut page = col().key("settings-storage").w_full().padding(20.0).gap(14.0).child(head);
+    let info = match &s.storage {
+        None => return page.child(p.m("Calculating…", BODY).key("storage-loading")),
+        Some(Err(e)) => return page.child(text(format!("Could not measure storage: {e}")).key("storage-error").font(BODY).color(p.error).wrap()),
+        Some(Ok(info)) => info,
+    };
+
+    page = page.child(p.m("SYSTEM STORAGE", SECTION));
+    match info.disk {
+        Some(d) => {
+            let pct = (d.used * 100).checked_div(d.total).unwrap_or(0);
+            page = page
+                .child(bar(p, "storage-disk-bar", format!("Disk {pct}% used"), d.used, d.total))
+                .child(row().w_full().gap(16.0)
+                    .child(p.t(format!("Total {}", fmt_bytes(d.total)), BODY).key("storage-disk-total"))
+                    .child(p.t(format!("Used {}", fmt_bytes(d.used)), BODY).key("storage-disk-used"))
+                    .child(p.t(format!("Free {}", fmt_bytes(d.free)), BODY).key("storage-disk-free")));
+        }
+        None => page = page.child(p.m("The volume's size is not available.", BODY).key("storage-disk-total")),
+    }
+
+    page = page.child(p.m("DATABASE", SECTION));
+    let file = match &info.path {
+        None => "In-memory database (no file)".to_string(),
+        Some(_) => format!(
+            "{} on disk  (mail.db {} · WAL {} · SHM {})",
+            fmt_bytes(info.file_bytes()),
+            fmt_bytes(info.db_bytes),
+            fmt_bytes(info.wal_bytes),
+            fmt_bytes(info.shm_bytes)
+        ),
+    };
+    page = page
+        .child(p.t(file, BODY).key("storage-db-file").wrap())
+        .child(bar(p, "storage-db-bar", "Database pages in use".into(), info.used(), info.allocated()))
+        .child(p.t(format!(
+            "{} used of {} allocated · {} reclaimable (free pages)",
+            fmt_bytes(info.used()),
+            fmt_bytes(info.allocated()),
+            fmt_bytes(info.reclaimable())
+        ), BODY).key("storage-db-used").wrap());
+    let path = info.path.as_ref().map_or("In memory".into(), |p| p.display().to_string());
+    page.child(col().w_full().gap(4.0)
+        .child(p.m("Location", SMALL))
+        .child(text(path).key("storage-db-path").font(MONO_BODY).color(p.text).selectable(true).wrap().w_full()))
+}
+
 // ---------- Root ----------
 
 pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -568,7 +676,11 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let narrow = cx.window_size().0 < 900.0;
     s.narrow.set(narrow);
     let mut main = row().w_full().h_full().fill(p.bg);
-    main = if narrow { main.child(rail(s, &p)) } else { main.child(sidebar(s, &p)) };
+    main = if narrow {
+        main.child(rail(s, &p))
+    } else {
+        main.child(tools_rail(&p)).child(el().w(1.0).h_full().fill(p.line)).child(sidebar(s, &p))
+    };
     main = main
         .child(el().w(1.0).h_full().fill(p.line))
         .child(message_list(s, &p))
@@ -583,6 +695,8 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let overlay = if s.form.open {
         Some(add_dialog(s, &p))
+    } else if s.prefs_open {
+        Some(prefs_dialog(s, &p))
     } else if s.show_settings {
         settings_dialog(s, &p)
     } else if s.show_source {

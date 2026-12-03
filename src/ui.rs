@@ -183,6 +183,14 @@ impl Prefs {
     }
 }
 
+/// A page of the Settings modal. Add a variant and a `SECTIONS` entry for a new page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Section {
+    Storage,
+}
+
+const SECTIONS: [(Section, &str, &str); 1] = [(Section::Storage, "storage", "Storage")];
+
 // ---------- Bounce grouping ----------
 
 /// One line of the message list: a message (an index into the rows) or the bounce group.
@@ -296,6 +304,13 @@ pub struct State {
     copied: Option<Option<f64>>,
     show_source: bool,
     show_settings: bool,
+    /// The app Settings modal (the gear) and its open section.
+    prefs_open: bool,
+    section: Section,
+    /// Settings › Storage numbers: `None` while calculating.
+    storage: Option<Result<db::StorageInfo, String>>,
+    /// Bumped per calculation, so an older result never replaces a newer one.
+    storage_gen: u64,
     /// The narrow layout's sidebar drawer is open.
     drawer: bool,
     /// The local day the list's row times were drawn on; a new day bumps `version`.
@@ -355,6 +370,10 @@ impl State {
             copied: None,
             show_source: false,
             show_settings: false,
+            prefs_open: false,
+            section: Section::Storage,
+            storage: None,
+            storage_gen: 0,
             drawer: false,
             day: 0,
             offset_hour: 0,
@@ -891,6 +910,35 @@ impl State {
         self.start_fetch(i, Some(password));
     }
 
+    fn open_prefs(&mut self) {
+        self.prefs_open = true;
+        self.drawer = false;
+        self.refresh_storage();
+    }
+
+    /// Recomputes Settings › Storage on a background thread (inline when headless).
+    fn refresh_storage(&mut self) {
+        self.storage = None;
+        self.storage_gen += 1;
+        let (generation, loc) = (self.storage_gen, self.loc.clone());
+        let measure = move || db::storage_info(&loc).map_err(|e| e.to_string());
+        let Some(h) = self.handle.clone().filter(|_| !rune::is_headless()) else {
+            self.storage = Some(measure());
+            return;
+        };
+        let spawned = rune::task::spawn("storage", move || {
+            let info = measure();
+            h.update(move |s, _| {
+                if s.storage_gen == generation {
+                    s.storage = Some(info);
+                }
+            });
+        });
+        if let Err(e) = spawned {
+            self.storage = Some(Err(format!("Could not start: {e}")));
+        }
+    }
+
     fn sort_menu(&mut self, tx: &mut Tx) {
         let menu = PopupMenu::picker(SORTS.iter().map(|(_, id, l)| (*id, *l)), id_of(&SORTS, self.prefs.sort));
         tx.popup_menu(menu, "btn-sort", |s: &mut State, picked, _| {
@@ -985,7 +1033,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus("search", true);
         return true;
     }
-    if tx.text_focused() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || s.form.open || s.show_source || s.show_settings || s.drawer_shown() {
+    if tx.text_focused() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || s.form.open || s.show_source || s.show_settings || s.prefs_open || s.drawer_shown() {
         return false;
     }
     match &ev.key {
@@ -1014,7 +1062,7 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key != Key::Escape || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
         return false;
     }
-    if s.form.open || s.show_settings || s.show_source || s.drawer_shown() {
+    if s.form.open || s.show_settings || s.show_source || s.prefs_open || s.drawer_shown() {
         return false;
     }
     if !s.search.text.is_empty() || !s.applied_search.is_empty() {
