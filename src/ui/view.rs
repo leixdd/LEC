@@ -1,0 +1,588 @@
+//! The three-pane view: sidebar, message list and reader, plus the modals.
+
+use rune::tok::{Family, TextStyle};
+use rune::{Color, Cx, El, FileDialogOptions, GrowthSpec, ScrollSpec, TextEdit, col, el, row, text, text_input};
+
+use super::{DATES, Item, Provider, SORTS, State, VIEWS, fmt_clock, fmt_full_time, fmt_list_time, label_of, unix_now};
+use crate::db::View;
+
+// ---------- Theme ----------
+
+const BODY: TextStyle = TextStyle::new(13.0, 400.0);
+const STRONG: TextStyle = TextStyle::new(13.0, 650.0);
+const SMALL: TextStyle = TextStyle::new(12.0, 450.0);
+const SECTION: TextStyle = TextStyle::new(11.0, 650.0).tracking(0.4);
+const HEAD: TextStyle = TextStyle::new(15.0, 650.0);
+const SUBJECT: TextStyle = TextStyle::new(22.0, 700.0).lh(28.0);
+const READ: TextStyle = TextStyle::new(14.0, 400.0).lh(24.5);
+const MONO: TextStyle = TextStyle::new(11.5, 600.0).family(Family::SystemMono);
+const MONO_BODY: TextStyle = TextStyle::new(12.0, 400.0).family(Family::SystemMono).lh(18.0);
+const CODE: TextStyle = TextStyle::new(34.0, 600.0).family(Family::SystemMono).tracking(4.0);
+
+/// The dark palette. Muted text on every surface stays above 4.5:1.
+#[derive(Clone, Copy)]
+struct Pal {
+    bg: Color,
+    side: Color,
+    list: Color,
+    line: Color,
+    text: Color,
+    muted: Color,
+    accent: Color,
+    on_accent: Color,
+    warn: Color,
+    warn_bg: Color,
+    sel: Color,
+    hover: Color,
+    error: Color,
+}
+
+fn hex(s: &str) -> Color {
+    rune::color::hex(s).unwrap_or(Color { r: 1.0, g: 0.0, b: 1.0, a: 1.0 })
+}
+
+impl Pal {
+    fn new(accent: &str) -> Pal {
+        Pal {
+            bg: hex("#141518"),
+            side: hex("#1C1D21"),
+            list: hex("#18191D"),
+            line: hex("#2A2C31"),
+            text: hex("#ECECEE"),
+            muted: hex("#A3A5AC"),
+            accent: rune::color::hex(accent).unwrap_or_else(|| hex(super::DEFAULT_ACCENT)),
+            on_accent: hex("#0B1220"),
+            warn: hex("#FFB38A"),
+            warn_bg: hex("#3A2A22"),
+            sel: hex("#22324D"),
+            hover: hex("#24262C"),
+            error: hex("#FF8A80"),
+        }
+    }
+
+    fn t(&self, s: impl Into<String>, style: TextStyle) -> El {
+        text(s.into()).font(style).color(self.text)
+    }
+    fn m(&self, s: impl Into<String>, style: TextStyle) -> El {
+        text(s.into()).font(style).color(self.muted)
+    }
+
+    /// A button at least 32 px tall. `primary` fills it with the accent.
+    fn button(&self, key: &str, label: &str, primary: bool) -> El {
+        el().key(key).role("button").label(label).h(32.0).px(10.0).center().radius(7.0)
+            .fill(if primary { self.accent } else { self.side })
+            .border(1.0, if primary { self.accent } else { self.line })
+            .hover(if primary { self.accent } else { self.hover })
+            .child(text(label.to_string()).font(STRONG).color(if primary { self.on_accent } else { self.text }))
+    }
+
+    /// A toggle chip; `checked` carries the pressed state to accessibility.
+    fn chip(&self, key: &str, label: &str, on: bool) -> El {
+        el().key(key).role("button").label(label).checked(on).h(32.0).px(10.0).center().radius(16.0)
+            .fill(if on { self.sel } else { self.list })
+            .border(1.0, if on { self.accent } else { self.line })
+            .hover(self.hover)
+            .child(text(label.to_string()).font(SMALL).color(if on { self.text } else { self.muted }))
+    }
+
+    fn field(&self, key: &str, label: &str, edit: &TextEdit, pick: fn(&mut State) -> &mut TextEdit) -> El {
+        let input = text_input(edit, BODY).key(key).label(label).placeholder(label, self.muted).color(self.text)
+            .w_full().h(32.0).px(8.0).radius(6.0).fill(self.bg).border(1.0, self.line)
+            .on_edit(move |s: &mut State| pick(s));
+        col().w_full().gap(3.0).child(self.m(label, SMALL)).child(input)
+    }
+
+    fn stat(&self, key: &str, label: &str, value: String, color: Option<Color>) -> El {
+        row().key(key).w_full().gap(6.0)
+            .child(self.m(label, BODY).w(96.0))
+            .child(text(value).font(BODY).color(color.unwrap_or(self.text)).grow(1.0))
+    }
+}
+
+/// A round avatar with the first letter of `name`.
+fn avatar(name: &str, size: f32, fg: Color, bg: Color) -> El {
+    let initial = name.trim().chars().find(|c| c.is_alphanumeric()).map_or("?".into(), |c| c.to_uppercase().to_string());
+    el().size(size, size).radius(size / 2.0).center().fill(bg).a11y_hidden()
+        .child(text(initial).font(TextStyle::new(size * 0.42, 650.0)).color(fg))
+}
+
+fn sender(name: &str, addr: &str) -> String {
+    if name.is_empty() { addr.to_string() } else { name.to_string() }
+}
+
+fn or_no_subject(s: &str) -> String {
+    if s.is_empty() { "(no subject)".into() } else { s.to_string() }
+}
+
+// ---------- Sidebar ----------
+
+fn view_count(s: &State, v: View) -> Option<i64> {
+    let st = &s.account()?.stats;
+    Some(match v {
+        View::All => st.downloaded,
+        View::Unread => st.unread,
+        View::Starred => st.starred,
+        View::Codes => st.codes,
+        View::Bounces => st.bounces,
+        View::Attachments => st.attachments,
+    })
+}
+
+const GLYPHS: [&str; 6] = ["▤", "●", "★", "#", "!", "@"];
+
+fn sidebar(s: &State, p: &Pal) -> El {
+    let mut top = col().w_full().gap(14.0).padding(12.0);
+    if let Some(n) = &s.notice {
+        top = top.child(text(n.clone()).key("sidebar-notice").font(BODY).color(p.error));
+    }
+
+    // Account card: switcher with several accounts, "+" adds one.
+    let card = match s.account() {
+        Some(a) => row().key("account-card").role("button").label(format!("Account {}", a.cfg.email)).w_full().gap(10.0).padding(8.0).radius(8.0)
+            .fill(p.list).border(1.0, p.line).hover(p.hover)
+            .on_press_tx(|s: &mut State, tx| s.account_menu(tx))
+            .child(avatar(&a.cfg.name, 32.0, p.on_accent, p.accent))
+            .child(col().grow(1.0).min_w(0.0).gap(1.0).child(p.t(&a.cfg.name, STRONG).truncate()).child(p.m(&a.cfg.email, SMALL).truncate())),
+        None => row().key("account-card").w_full().padding(8.0).child(p.m("No accounts yet.", BODY).grow(1.0)),
+    };
+    let add = el().key("btn-open-add").role("button").label("Add account").size(32.0, 32.0).center().radius(8.0).fill(p.list).border(1.0, p.line).hover(p.hover)
+        .on_press(|s: &mut State| s.open_dialog())
+        .child(p.t("+", HEAD));
+    top = top.child(row().w_full().gap(6.0).child(card.grow(1.0).min_w(0.0)).child(add));
+
+    let mut boxes = col().w_full().gap(2.0).child(p.m("MAILBOXES", SECTION).px(8.0));
+    for (i, (v, id, label)) in VIEWS.iter().copied().enumerate() {
+        let on = s.prefs.view == v;
+        let count = view_count(s, v).map_or(String::new(), |n| n.to_string());
+        boxes = boxes.child(
+            row().key(format!("mailbox-{id}")).role("button").label(label).checked(on).w_full().h(32.0).px(8.0).gap(10.0).radius(6.0)
+                .fill(if on { p.sel } else { p.side }).hover(p.hover)
+                .on_press(move |s: &mut State| {
+                    s.drawer = false;
+                    s.set_prefs(|p| p.view = v);
+                })
+                .child(text(GLYPHS[i]).font(SMALL).color(if on { p.accent } else { p.muted }).w(14.0))
+                .child(text(label).font(if on { STRONG } else { BODY }).color(p.text).grow(1.0))
+                .child(p.m(count, SMALL)),
+        );
+    }
+    top = top.child(boxes);
+
+    if !s.top_senders.is_empty() {
+        let mut senders = col().w_full().gap(2.0).child(p.m("TOP SENDERS", SECTION).px(8.0));
+        for (n, (name, addr, count)) in s.top_senders.iter().enumerate() {
+            let q = format!("from:{addr}");
+            senders = senders.child(
+                row().key(format!("top-sender-{n}")).role("button").label(format!("Messages from {addr}")).w_full().h(32.0).px(8.0).gap(8.0).radius(6.0).hover(p.hover)
+                    .on_press(move |s: &mut State| s.set_search(&q))
+                    .child(avatar(&sender(name, addr), 20.0, p.text, p.line))
+                    .child(p.t(sender(name, addr), BODY).truncate().grow(1.0).min_w(0.0))
+                    .child(p.m(count.to_string(), SMALL)),
+            );
+        }
+        top = top.child(senders);
+    }
+
+    let mut side = col().key("sidebar").w(240.0).h_full().fill(p.side)
+        .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(top));
+    if let Some(a) = s.account() {
+        side = side.child(sync_card(s, a, p));
+    }
+    side
+}
+
+fn sync_card(s: &State, a: &super::AccountView, p: &Pal) -> El {
+    // This session's fetch error, else the one saved by the last fetch.
+    let error = if a.fetching { None } else { a.error.as_ref().or(a.stats.last_error.as_ref()) };
+    let (dot, status) = match error {
+        Some(e) => (p.error, e.clone()),
+        None if a.fetching => (p.accent, a.status.clone()),
+        None => (hex("#5BD28C"), "Up to date".to_string()),
+    };
+    let last = a.stats.last_sync.map_or("Never synced".into(), |t| format!("Last sync {}", fmt_list_time(t, unix_now(), s.utc_offset)));
+    let total = a.stats.server_total.map_or("?".into(), |n| n.to_string());
+    let fetch = p.button("btn-fetch", if a.fetching { "Checking server…" } else { "Fetch now" }, !a.fetching).w_full().disabled(a.fetching);
+    col().key("sync-card").w_full().padding(12.0).gap(6.0).fill(p.list).border(1.0, p.line)
+        .child(row().w_full().gap(8.0)
+            .child(el().size(8.0, 8.0).radius(4.0).fill(dot).a11y_hidden())
+            .child(text(status).key("sync-status").font(STRONG).color(if error.is_some() { p.error } else { p.text }).max_lines(3).grow(1.0).min_w(0.0)))
+        .child(p.m(last, SMALL))
+        .child(p.m(format!("Downloaded {} of {total}", a.stats.downloaded), SMALL).key("sync-downloaded"))
+        .child(p.m(format!("{} · {}:{}", a.cfg.protocol.name(), a.cfg.host, a.cfg.port), SMALL).truncate())
+        .child(if a.fetching { fetch } else { fetch.on_press(|s: &mut State| s.fetch_selected()) })
+        .child(el().key("link-account-settings").role("link").label("Account settings").h(32.0).center()
+            .on_press(|s: &mut State| s.show_settings = true)
+            .child(text("Account settings…").font(SMALL).color(p.accent)))
+}
+
+/// The narrow layout's icon rail.
+fn rail(s: &State, p: &Pal) -> El {
+    let mut r = col().key("rail").w(52.0).h_full().py(10.0).gap(4.0).center().fill(p.side)
+        .child(el().key("btn-drawer").role("button").label("Show sidebar").size(36.0, 36.0).center().radius(8.0).hover(p.hover)
+            .on_press(|s: &mut State| s.drawer = !s.drawer)
+            .child(p.t("☰", HEAD)));
+    for (i, (v, id, label)) in VIEWS.iter().copied().enumerate() {
+        let on = s.prefs.view == v;
+        r = r.child(el().key(format!("rail-{id}")).role("button").label(label).checked(on).size(36.0, 36.0).center().radius(8.0)
+            .fill(if on { p.sel } else { p.side }).hover(p.hover)
+            .on_press(move |s: &mut State| s.set_prefs(|p| p.view = v))
+            .child(text(GLYPHS[i]).font(BODY).color(if on { p.accent } else { p.muted })));
+    }
+    r
+}
+
+// ---------- Message list ----------
+
+fn list_header(s: &State, p: &Pal) -> El {
+    let title = label_of(&VIEWS, s.prefs.view);
+    let shown = s.rows.len();
+    let sort = format!("Sort: {} ▾", label_of(&SORTS, s.prefs.sort));
+    let mut search = row().w_full().gap(6.0).child(
+        text_input(&s.search, BODY).key("search").label("Search mail").placeholder("Search  (from: subject: has:code is:unread …)", p.muted).color(p.text)
+            .grow(1.0).min_w(0.0).h(32.0).px(10.0).radius(7.0).fill(p.bg).border(1.0, p.line)
+            .on_edit(|s: &mut State| &mut s.search)
+            .on_escape(|s: &mut State, _| s.set_search("")),
+    );
+    if !s.search.text.is_empty() {
+        search = search.child(el().key("search-clear").role("button").label("Clear search").size(32.0, 32.0).center().radius(7.0).hover(p.hover)
+            .on_press(|s: &mut State| s.set_search(""))
+            .child(p.m("✕", BODY)));
+    }
+    let pr = &s.prefs;
+    let chips = row().w_full().gap(6.0).flex_wrap()
+        .child(p.chip("chip-unread", "Unread", pr.unread).on_press(|s: &mut State| s.set_prefs(|p| p.unread = !p.unread)))
+        .child(p.chip("chip-starred", "Starred", pr.starred).on_press(|s: &mut State| s.set_prefs(|p| p.starred = !p.starred)))
+        .child(p.chip("chip-attachment", "Has attachment", pr.has_attachment).on_press(|s: &mut State| s.set_prefs(|p| p.has_attachment = !p.has_attachment)))
+        .child(p.chip("chip-hide-bounces", "Hide bounces", pr.hide_bounces).on_press(|s: &mut State| s.set_prefs(|p| p.hide_bounces = !p.hide_bounces)));
+    let mut dates = row().key("date-range").role("radiogroup").label("Date").w_full().padding(2.0).radius(8.0).fill(p.bg).border(1.0, p.line);
+    for (d, id, label) in DATES {
+        let on = pr.date == d;
+        dates = dates.child(el().key(format!("date-{id}")).role("radio").label(label).checked(on).grow(1.0).h(30.0).center().radius(6.0)
+            .fill(if on { p.sel } else { p.bg }).hover(p.hover)
+            .on_press(move |s: &mut State| s.set_prefs(|p| p.date = d))
+            .child(text(label).font(SMALL).color(if on { p.text } else { p.muted })));
+    }
+    col().w_full().padding(12.0).gap(10.0)
+        .child(row().w_full().gap(8.0)
+            .child(col().grow(1.0).min_w(0.0).gap(1.0)
+                .child(text(title).key("list-title").font(HEAD).color(p.text))
+                .child(p.m(format!("{shown} shown of {}", s.total), SMALL).key("list-count")))
+            .child(p.button("btn-sort", &sort, false).on_press_tx(|s: &mut State, tx| s.sort_menu(tx))))
+        .child(search)
+        .child(chips)
+        .child(dates)
+}
+
+fn message_row(s: &State, p: &Pal, i: usize) -> El {
+    let m = &s.rows[i];
+    let id = m.id;
+    let open = s.open.as_ref().is_some_and(|d| d.row.id == id);
+    let name = sender(&m.from_name, &m.from_addr);
+    let (afg, abg) = if m.is_bounce { (p.warn, p.warn_bg) } else { (p.text, p.line) };
+    let mut top = row().w_full().gap(6.0)
+        .child(text(name.clone()).font(if m.read { BODY } else { STRONG }).color(p.text).truncate().grow(1.0).min_w(0.0));
+    if m.starred {
+        top = top.child(text("★").font(SMALL).color(p.warn));
+    }
+    top = top.child(p.m(fmt_list_time(m.ts, unix_now(), s.utc_offset), SMALL));
+    let mut bottom = row().w_full().gap(6.0).child(p.m(if m.preview.is_empty() { " ".into() } else { m.preview.clone() }, SMALL).truncate().grow(1.0).min_w(0.0));
+    if let Some(code) = &m.code {
+        bottom = bottom.child(el().px(6.0).py(2.0).radius(4.0).fill(p.sel).child(text(format!("Code {code}")).font(MONO).color(p.text)));
+    }
+    let label = format!("{}{name}: {}", if m.read { "" } else { "Unread, " }, or_no_subject(&m.subject));
+    row().role("button").label(label).focusable(true).w_full().px(10.0).py(9.0).gap(10.0)
+        .fill(if open { p.sel } else { p.list }).hover(if open { p.sel } else { p.hover })
+        .on_press(move |s: &mut State| s.open_message(id))
+        .child(el().size(6.0, 6.0).radius(3.0).fill(if m.read { p.list } else { p.accent }).a11y_hidden())
+        .child(avatar(&name, 32.0, afg, abg))
+        .child(col().grow(1.0).min_w(0.0).gap(2.0)
+            .child(top)
+            .child(text(or_no_subject(&m.subject)).font(if m.read { BODY } else { STRONG }).color(p.text).truncate())
+            .child(bottom))
+}
+
+fn group_row(s: &State, p: &Pal, count: usize) -> El {
+    let arrow = if s.bounces_expanded { "▾" } else { "▸" };
+    row().role("button").label(format!("Mail Delivery System, {count} bounces")).checked(s.bounces_expanded).focusable(true)
+        .w_full().px(10.0).py(9.0).gap(10.0).fill(p.list).hover(p.hover)
+        .on_press(|s: &mut State| s.toggle_group())
+        .child(el().w(6.0).a11y_hidden())
+        .child(avatar("!", 32.0, p.warn, p.warn_bg))
+        .child(row().grow(1.0).min_w(0.0).h(40.0).px(10.0).gap(8.0).radius(6.0).border(1.0, p.warn).border_dash(4.0, 3.0)
+            .child(text(format!("Mail Delivery System ×{count}")).font(STRONG).color(p.warn).grow(1.0).truncate())
+            .child(p.m(arrow, BODY)))
+}
+
+fn message_list(s: &State, p: &Pal) -> El {
+    let pane = col().key("list-pane").grow(2.0).max_w(480.0).min_w(300.0).h_full().fill(p.list).child(list_header(s, p))
+        .child(el().w_full().h(1.0).fill(p.line));
+    if s.selected_id().is_none() {
+        return pane.child(col().key("message-list").w_full().grow(1.0).center().child(p.m("Add an account to get started.", BODY)));
+    }
+    if s.items.is_empty() {
+        return pane.child(col().key("empty-state").w_full().grow(1.0).gap(12.0).center()
+            .child(p.t("No messages match", HEAD))
+            .child(p.button("btn-clear-filters", "Clear all filters", false).on_press(|s: &mut State| s.clear_filters())));
+    }
+    let pal = *p;
+    let open_id = s.open.as_ref().map(|d| (d.row.id, d.row.read, d.row.starred));
+    pane.child(col().key("message-list").role("list").label("Messages").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(
+        col().key("message-rows").w_full().growth(GrowthSpec::default())
+            .virtual_rows_version((s.version, open_id, s.bounces_expanded))
+            .virtual_rows(
+                s.items.len(),
+                72.0,
+                |s: &State, r| match s.items[r] {
+                    Item::Msg(i) => format!("message-{}", s.rows[i].id).into(),
+                    Item::Group { .. } => "bounce-group".into(),
+                },
+                move |s: &State, r| match s.items[r] {
+                    Item::Msg(i) => message_row(s, &pal, i),
+                    Item::Group { count } => group_row(s, &pal, count),
+                },
+            ),
+    ))
+}
+
+// ---------- Reader ----------
+
+fn tool(p: &Pal, key: &str, label: &str) -> El {
+    p.button(key, label, false)
+}
+
+fn reader(s: &State, p: &Pal) -> El {
+    let mut pane = col().key("reader").grow(3.0).min_w(0.0).h_full().fill(p.bg);
+    if s.undo.is_some() {
+        pane = pane.child(row().key("undo-bar").role("status").w_full().px(16.0).py(8.0).gap(10.0).fill(p.sel)
+            .child(p.t("Deleted", BODY).grow(1.0))
+            .child(p.button("btn-undo", "Undo", true).on_press(|s: &mut State| s.undo_delete())));
+    }
+    let Some(d) = &s.open else {
+        return pane.child(col().w_full().grow(1.0).center().child(p.m("Select a message to read it", BODY)));
+    };
+    let m = &d.row;
+    let addr = m.from_addr.clone();
+    let (pos, of) = s.position().unwrap_or((0, s.nav_ids().len()));
+    let actions = row().grow(1.0).min_w(0.0).gap(6.0).flex_wrap()
+        .child(tool(p, "btn-star", if m.starred { "★ Unstar" } else { "☆ Star" }).on_press(|s: &mut State| s.toggle_star()))
+        .child(tool(p, "btn-read", if m.read { "Mark unread" } else { "Mark read" }).on_press(|s: &mut State| s.toggle_read()))
+        .child(tool(p, "btn-more-from", "More from sender").on_press(move |s: &mut State| s.set_search(&format!("from:{addr}"))))
+        .child(tool(p, "btn-source", "View source").on_press(|s: &mut State| s.show_source = true))
+        .child(tool(p, "btn-delete", "Delete").on_press(|s: &mut State| s.delete_open()));
+    let nav = row().gap(6.0)
+        .child(p.m(if pos > 0 { format!("{pos} of {of}") } else { format!("– of {of}") }, SMALL).key("reader-position"))
+        .child(tool(p, "btn-prev", "‹").label("Previous message").on_press_tx(|s: &mut State, tx| s.step(-1, tx)))
+        .child(tool(p, "btn-next", "›").label("Next message").on_press_tx(|s: &mut State, tx| s.step(1, tx)));
+    let toolbar = row().key("reader-toolbar").role("toolbar").w_full().px(16.0).py(10.0).gap(10.0).child(actions).child(nav);
+
+    let name = sender(&m.from_name, &m.from_addr);
+    let from = if m.from_name.is_empty() { m.from_addr.clone() } else { format!("{} <{}>", m.from_name, m.from_addr) };
+    let to = s.account().map_or(d.to_addr.clone(), |a| a.cfg.email.clone());
+    let (afg, abg) = if m.is_bounce { (p.warn, p.warn_bg) } else { (p.on_accent, p.accent) };
+    let mut content = col().w_full().max_w(720.0).gap(16.0)
+        .child(text(or_no_subject(&m.subject)).key("reader-subject").font(SUBJECT).color(p.text).wrap())
+        .child(row().w_full().gap(10.0)
+            .child(avatar(&name, 36.0, afg, abg))
+            .child(col().grow(1.0).min_w(0.0).gap(2.0)
+                .child(p.t(from, STRONG).key("reader-from").truncate())
+                .child(p.m(format!("to {to} · {}", fmt_full_time(m.ts, s.utc_offset)), SMALL).key("reader-date").truncate())));
+
+    if let Some(code) = &m.code {
+        let mut card = col().key("code-card").role("group").label("Verification code").w_full().padding(16.0).gap(8.0).radius(10.0).fill(p.side).border(1.0, p.accent)
+            .child(text("VERIFICATION CODE DETECTED").font(SECTION).color(p.accent))
+            .child(text(code.clone()).key("code-value").font(CODE).color(p.text));
+        if let Some(exp) = d.code_expires_at {
+            let mins = ((exp - m.ts) / 60).max(0);
+            card = card.child(p.m(format!("Valid {mins} minutes · expires {}", fmt_clock(exp, s.utc_offset)), SMALL).key("code-expiry"));
+        }
+        let copied = s.copied.is_some();
+        card = card.child(row().child(p.button("btn-copy-code", if copied { "Copied ✓" } else { "Copy code" }, true).on_press_tx(|s: &mut State, tx| s.copy_code(tx))));
+        content = content.child(card);
+    }
+    if m.is_bounce {
+        let mut card = col().key("bounce-card").role("group").label("Delivery failed").w_full().padding(16.0).gap(6.0).radius(10.0).fill(p.warn_bg).border(1.0, p.warn)
+            .child(text("Delivery failed: automatic notice from the mail server").font(STRONG).color(p.warn));
+        if let Some(r) = &d.bounce_recipient {
+            card = card.child(p.t(format!("Recipient: {r}"), BODY).key("bounce-recipient"));
+        }
+        if let Some(r) = &d.bounce_reason {
+            card = card.child(p.t(format!("Reason: {r}"), BODY).key("bounce-reason").wrap());
+        }
+        card = card.child(row().w_full().gap(8.0).flex_wrap()
+            .child(p.button("btn-hide-bounces", "Hide bounces from list", false).on_press(|s: &mut State| s.set_prefs(|p| {
+                p.hide_bounces = true;
+                // Hidden bounces would empty the Bounces view.
+                if p.view == View::Bounces {
+                    p.view = View::All;
+                }
+            })))
+            .child(p.button("btn-open-bounces", "Open Bounces mailbox", false).on_press(|s: &mut State| s.set_prefs(|p| p.view = View::Bounces))));
+        content = content.child(card);
+    }
+    if d.file_missing {
+        content = content.child(text(format!("The message file is missing: {}", d.path.display())).key("reader-missing").font(SMALL).color(p.warn).wrap());
+    }
+    content = content.child(text(d.body.clone()).key("reader-body").font(READ).color(p.text).wrap().w_full());
+
+    pane.child(toolbar)
+        .child(el().w_full().h(1.0).fill(p.line))
+        .child(col().w_full().grow(1.0).min_h(0.0).px(28.0).py(20.0).scroll(ScrollSpec { stick_bottom: false }).child(content))
+}
+
+// ---------- Modals ----------
+
+fn modal(panel: El) -> [El; 2] {
+    [
+        el().absolute(0.0, 0.0).w_full().h_full().fill(rune::oklcha(0.0, 0.0, 0.0, 0.55)).a11y_hidden(),
+        col().absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(panel),
+    ]
+}
+
+fn close_button(p: &Pal, key: &str, on: fn(&mut State)) -> El {
+    el().key(key).role("button").label("Close").size(32.0, 32.0).center().radius(16.0).hover(p.hover)
+        .on_press(on)
+        .child(p.m("✕", BODY))
+}
+
+fn panel(p: &Pal, key: &str, title: &str, w: f32, close_key: &str, close: fn(&mut State)) -> El {
+    col().key(key).role("dialog").label(title).w(w).padding(20.0).gap(12.0).radius(12.0).fill(p.side).border(1.0, p.line)
+        .modal(true, close)
+        .child(row().w_full().gap(8.0).child(p.t(title, HEAD).grow(1.0)).child(close_button(p, close_key, close)))
+}
+
+fn settings_dialog(s: &State, p: &Pal) -> Option<El> {
+    let a = s.account()?;
+    let close: fn(&mut State) = |s| s.show_settings = false;
+    let st = &a.stats;
+    let error = a.error.as_ref().or(st.last_error.as_ref());
+    Some(panel(p, "account-settings-dialog", "Account settings", 460.0, "btn-settings-close", close)
+        .child(p.m("STATS", SECTION))
+        .child(p.stat("stat-total", "Total", st.server_total.map_or("—".into(), |n| n.to_string()), None))
+        .child(p.stat("stat-downloaded", "Downloaded", st.downloaded.to_string(), None))
+        .child(p.stat("stat-last-sync", "Last sync", st.last_sync.map_or("Never".into(), |t| fmt_full_time(t, s.utc_offset)), None))
+        .child(p.stat("stat-status", "Status", error.map_or_else(|| a.status.clone(), |e| format!("Error: {e}")), error.map(|_| p.error)))
+        .child(p.m("DETAILS", SECTION))
+        .child(p.stat("detail-email", "Email", a.cfg.email.clone(), None))
+        .child(p.stat("detail-protocol", "Protocol", a.cfg.protocol.name().into(), None))
+        .child(p.stat("detail-server", "Server", format!("{}:{}", a.cfg.host, a.cfg.port), None))
+        .child(p.stat("detail-username", "Username", a.cfg.username.clone(), None))
+        .child(p.stat("detail-folder", "Folder", a.cfg.folder.display().to_string(), None)))
+}
+
+fn source_dialog(s: &State, p: &Pal) -> Option<El> {
+    let d = s.open.as_ref()?;
+    let close: fn(&mut State) = |s| s.show_source = false;
+    let src = if d.raw.is_empty() { "(The message file is missing.)".to_string() } else { d.raw.clone() };
+    Some(panel(p, "source-dialog", "Message source", 760.0, "btn-source-close", close).h(560.0)
+        .child(col().key("source-view").w_full().grow(1.0).min_h(0.0).padding(10.0).radius(6.0).fill(p.bg).scroll(ScrollSpec { stick_bottom: false })
+            .child(text(src).font(MONO_BODY).color(p.text).wrap().w_full())))
+}
+
+/// A provider tile: a coloured disc with a glyph, and its name.
+fn tile(p: &Pal, key: &str, glyph: &str, name: &str, hue: f32, prov: Provider) -> El {
+    col().key(key).role("button").label(name).w(120.0).h(104.0).gap(8.0).center().radius(10.0)
+        .fill(p.bg).border(1.0, p.line).hover(p.hover)
+        .on_press(move |s: &mut State| s.choose(prov))
+        .child(el().size(44.0, 44.0).radius(22.0).center().fill(rune::oklch(0.6, 0.15, hue))
+            .child(text(glyph.to_string()).font(HEAD).color(rune::oklch(1.0, 0.0, 0.0))))
+        .child(p.t(name, BODY))
+}
+
+fn add_dialog(s: &State, p: &Pal) -> El {
+    let f = &s.form;
+    let header = row().w_full().gap(8.0)
+        .child(p.t("Add account", HEAD).grow(1.0))
+        .child(close_button(p, "btn-dialog-close", |s| s.close_dialog()));
+    let mut panel = col().key("add-dialog").role("dialog").label("Add account").w(480.0).padding(20.0).gap(12.0).radius(12.0)
+        .fill(p.side).border(1.0, p.line)
+        .modal(false, |s: &mut State| s.close_dialog())
+        .child(header);
+    let Some(prov) = f.provider else {
+        return panel
+            .child(p.t("Choose your account type.", BODY))
+            .child(row().w_full().gap(12.0).center()
+                .child(tile(p, "tile-google", "G", "Google", 25.0, Provider::Google))
+                .child(tile(p, "tile-pop", "P", "POP", 150.0, Provider::Pop))
+                .child(tile(p, "tile-imap", "I", "IMAP", 250.0, Provider::Imap)));
+    };
+    let heading = match prov {
+        Provider::Google => "Google account",
+        Provider::Pop => "POP account settings",
+        Provider::Imap => "IMAP account settings",
+    };
+    panel = panel
+        .child(el().key("btn-back").role("link").label("Back").h(32.0).on_press(|s: &mut State| s.back())
+            .child(text("← Back").font(SMALL).color(p.accent)))
+        .child(p.t(heading, HEAD))
+        .child(p.field("field-display-name", "Display name", &f.name, |s| &mut s.form.name))
+        .child(p.field("field-email", "Email", &f.email, |s| &mut s.form.email));
+    if prov != Provider::Google {
+        panel = panel.child(p.field("field-username", "Username (defaults to the email)", &f.username, |s| &mut s.form.username));
+    }
+    let pw_label = if prov == Provider::Google { "App password" } else { "Password" };
+    panel = panel.child(col().w_full().gap(3.0).child(p.m(pw_label, SMALL))
+        .child(text_input(&f.password, BODY).secure().key("field-password").label(pw_label).placeholder(pw_label, p.muted)
+            .color(p.text).w_full().h(32.0).px(8.0).radius(6.0).fill(p.bg).border(1.0, p.line)
+            .on_edit(|s: &mut State| &mut s.form.password)));
+    if prov == Provider::Google {
+        panel = panel
+            .child(p.m("Create an app password at myaccount.google.com/apppasswords (needs 2-Step Verification).", SMALL).wrap())
+            .child(p.stat("google-server", "Server", "imap.gmail.com:993".into(), None));
+    } else {
+        panel = panel.child(p.m("INCOMING MAIL", SECTION)).child(row().w_full().gap(6.0)
+            .child(col().grow(1.0).child(p.field("field-host", "Server", &f.host, |s| &mut s.form.host)))
+            .child(col().w(80.0).child(p.field("field-port", "Port", &f.port, |s| &mut s.form.port))));
+    }
+    let folder = f.folder.as_ref().map_or("Choose download folder…".into(), |p| p.display().to_string());
+    panel = panel
+        .child(p.m("The connection is always encrypted (SSL/TLS).", SMALL))
+        .child(col().w_full().gap(3.0).child(p.m("Download folder", SMALL))
+            .child(p.button("field-folder", &folder, false).w_full().on_press_tx(|_: &mut State, tx| {
+                let opts = FileDialogOptions { title: "Download folder".into(), ..Default::default() };
+                tx.open_folder(opts, |s: &mut State, r, _| match r {
+                    Ok(Some(p)) => s.form.folder = Some(p),
+                    Ok(None) => {}
+                    Err(e) => s.form.error = Some(format!("Folder dialog failed: {e}")),
+                });
+            })));
+    if let Some(e) = &f.error {
+        panel = panel.child(text(e.clone()).key("dialog-error").font(BODY).color(if f.saving { p.muted } else { p.error }).wrap());
+    }
+    panel.child(row().w_full().child(el().grow(1.0))
+        .child(p.button("btn-add-account", if f.saving { "Saving…" } else { "Add account" }, !f.saving).px(18.0).on_press(|s: &mut State| s.add_account())))
+}
+
+// ---------- Root ----------
+
+pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let p = Pal::new(&s.prefs.accent);
+    let narrow = cx.window_size().0 < 900.0;
+    let mut main = row().w_full().h_full().fill(p.bg);
+    main = if narrow { main.child(rail(s, &p)) } else { main.child(sidebar(s, &p)) };
+    main = main
+        .child(el().w(1.0).h_full().fill(p.line))
+        .child(message_list(s, &p))
+        .child(el().w(1.0).h_full().fill(p.line))
+        .child(reader(s, &p));
+    let mut root = col().w_full().h_full().child(main);
+    if narrow && s.drawer {
+        root = root
+            .child(el().key("drawer-scrim").absolute(0.0, 0.0).w_full().h_full().fill(rune::oklcha(0.0, 0.0, 0.0, 0.45)).a11y_hidden()
+                .on_press(|s: &mut State| s.drawer = false))
+            .child(row().absolute(0.0, 0.0).h_full().child(sidebar(s, &p).on_escape(|s: &mut State, _| s.drawer = false)));
+    }
+    let overlay = if s.form.open {
+        Some(add_dialog(s, &p))
+    } else if s.show_settings {
+        settings_dialog(s, &p)
+    } else if s.show_source {
+        source_dialog(s, &p)
+    } else {
+        None
+    };
+    if let Some(panel) = overlay {
+        let [scrim, holder] = modal(panel);
+        root = root.child(scrim).child(holder);
+    }
+    root
+}
