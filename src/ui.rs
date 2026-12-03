@@ -12,7 +12,7 @@ use rune::{App, AppHandle, AppSpec, Key, KeyEvent, PopupMenu, TextEdit, Tx};
 use rusqlite::Connection;
 
 use crate::db::{self, DateRange, Detail, Location, Query, Row, Sort, Stats, View};
-use crate::{Account, Event, Protocol, config_path, fetch, is_downloaded, load_password, save_password};
+use crate::{Account, Event, GMAIL_SMTP, Protocol, Security, config_path, fetch, is_downloaded, load_password, save_password, smtp_defaults};
 
 pub struct AccountView {
     pub cfg: Account,
@@ -53,6 +53,13 @@ pub struct Form {
     port: TextEdit,
     username: TextEdit,
     password: TextEdit,
+    /// Outgoing server (not shown for Google, which is fixed).
+    smtp_host: TextEdit,
+    smtp_port: TextEdit,
+    smtp_security: Security,
+    /// The last server filled in from the incoming one; while `smtp_host` still equals it,
+    /// `poll` keeps it following the incoming server.
+    smtp_auto: String,
     folder: Option<PathBuf>,
     error: Option<String>,
     /// A password save is in flight; further adds are ignored.
@@ -70,11 +77,75 @@ impl Default for Form {
             port: TextEdit::new(""),
             username: TextEdit::new(""),
             password: TextEdit::new(""),
+            smtp_host: TextEdit::new(""),
+            smtp_port: TextEdit::new(Security::Tls.default_port().to_string()),
+            smtp_security: Security::Tls,
+            smtp_auto: String::new(),
             folder: None,
             error: None,
             saving: false,
         }
     }
+}
+
+/// The compose modal.
+pub struct Compose {
+    open: bool,
+    to: TextEdit,
+    cc: TextEdit,
+    subject: TextEdit,
+    body: TextEdit,
+    /// A send is in flight: Send is disabled and the modal stays open.
+    sending: bool,
+    error: Option<String>,
+}
+
+impl Default for Compose {
+    fn default() -> Self {
+        Compose { open: false, to: TextEdit::new(""), cc: TextEdit::new(""), subject: TextEdit::new(""), body: TextEdit::new(""), sending: false, error: None }
+    }
+}
+
+/// One account's outgoing server in Settings › Accounts, being edited.
+pub struct SmtpEdit {
+    id: i64,
+    host: TextEdit,
+    port: TextEdit,
+    security: Security,
+    /// The last save's outcome.
+    msg: Option<Result<String, String>>,
+}
+
+/// Switches `security`, moving `port` along when it still holds the other choice's default.
+fn pick_security(port: &mut TextEdit, security: &mut Security, to: Security) {
+    if port.text.trim() == security.default_port().to_string() || port.text.trim().is_empty() {
+        *port = TextEdit::new(to.default_port().to_string());
+    }
+    *security = to;
+}
+
+/// Validates an outgoing server and port as typed.
+fn parse_smtp(host: &str, port: &str) -> Result<(String, u16), String> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err("Please fill in the outgoing (SMTP) server.".into());
+    }
+    if host.contains(|c: char| c.is_whitespace() || c.is_control() || c == '/' || c == '@') {
+        return Err(format!("Not a valid server name: {host}"));
+    }
+    match port.trim().parse::<u16>() {
+        Ok(p) if p > 0 => Ok((host.to_string(), p)),
+        _ => Err("The outgoing port must be a number from 1 to 65535.".into()),
+    }
+}
+
+/// Saves a sent message's copy to the account folder as `local-<time>-<random>` and adds it
+/// to the Sent folder.
+fn save_sent_copy(conn: &Connection, acct: &Account, raw: &[u8]) -> Result<(), String> {
+    let uid = format!("local-{}-{}", unix_now(), &crate::random_token()[..12]);
+    let path = crate::save_eml(&acct.folder, &uid, raw).map_err(|e| format!("Could not save the sent copy: {e}"))?;
+    db::insert_message(conn, acct.id, &uid, &path, raw).map_err(|e| format!("Could not store the sent copy: {e}"))?;
+    db::refresh_stats(conn, acct.id).map_err(|e| format!("Database error: {e}"))
 }
 
 // ---------- Preferences (persisted in the settings table) ----------
@@ -111,8 +182,9 @@ impl Default for Prefs {
     }
 }
 
-const VIEWS: [(View, &str, &str); 6] = [
-    (View::All, "all", "All mail"),
+const VIEWS: [(View, &str, &str); 7] = [
+    (View::All, "all", "Inbox"),
+    (View::Sent, "sent", "Sent"),
     (View::Unread, "unread", "Unread"),
     (View::Starred, "starred", "Starred"),
     (View::Codes, "codes", "Codes & OTPs"),
@@ -187,9 +259,10 @@ impl Prefs {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Section {
     Storage,
+    Accounts,
 }
 
-const SECTIONS: [(Section, &str, &str); 1] = [(Section::Storage, "storage", "Storage")];
+const SECTIONS: [(Section, &str, &str); 2] = [(Section::Storage, "storage", "Storage"), (Section::Accounts, "accounts", "Accounts")];
 
 // ---------- Bounce grouping ----------
 
@@ -326,6 +399,11 @@ pub struct State {
     /// Showing a scene: its data is fake, so nothing is fetched or written to the Keychain.
     scene: bool,
     form: Form,
+    compose: Compose,
+    /// "Sent ✓" since this poll time (`Some(None)` until `poll` stamps it).
+    sent_note: Option<Option<f64>>,
+    /// Settings › Accounts: each account's outgoing server as edited.
+    smtp_edits: Vec<SmtpEdit>,
 }
 
 /// Whether this run asks for a `--scene` (rune applies scenes to windowed runs too).
@@ -382,6 +460,9 @@ impl State {
             stats_gen: HashMap::new(),
             scene: false,
             form: Form::default(),
+            compose: Compose::default(),
+            sent_note: None,
+            smtp_edits: Vec::new(),
         };
         match db::open(&s.loc) {
             Ok(conn) => {
@@ -816,6 +897,27 @@ impl State {
         };
     }
 
+    /// Keeps the add form's outgoing server following the incoming one (and the email), until
+    /// the user edits it. Returns whether it changed.
+    fn follow_smtp_host(&mut self) -> bool {
+        let f = &mut self.form;
+        if !f.open || f.provider.is_none_or(|p| p == Provider::Google) || *f.smtp_host.text != *f.smtp_auto {
+            return false;
+        }
+        let (guess, _, _) = smtp_defaults(&f.email.text, &f.host.text);
+        if guess == f.smtp_auto {
+            return false;
+        }
+        f.smtp_host = TextEdit::new(&guess);
+        f.smtp_auto = guess;
+        true
+    }
+
+    fn set_form_security(&mut self, to: Security) {
+        let f = &mut self.form;
+        pick_security(&mut f.smtp_port, &mut f.smtp_security, to);
+    }
+
     fn back(&mut self) {
         if !self.form.saving {
             self.open_dialog();
@@ -846,6 +948,19 @@ impl State {
             f.error = Some("Port must be a number.".into());
             return;
         };
+        let smtp = if provider == Provider::Google {
+            Ok((GMAIL_SMTP.to_string(), Security::Tls.default_port()))
+        } else {
+            parse_smtp(&f.smtp_host.text, &f.smtp_port.text)
+        };
+        let (smtp_host, smtp_port) = match smtp {
+            Ok(v) => v,
+            Err(e) => {
+                f.error = Some(e);
+                return;
+            }
+        };
+        let smtp_security = if provider == Provider::Google { Security::Tls } else { f.smtp_security };
         let Some(folder) = f.folder.clone() else {
             f.error = Some("Please choose a download folder.".into());
             return;
@@ -859,7 +974,7 @@ impl State {
             return;
         }
         let service = Account::service_for(protocol, &username, &host, port);
-        let cfg = Account { id: 0, name, email, protocol, host, port, username, folder, service };
+        let cfg = Account { id: 0, name, email, protocol, host, port, username, folder, service, smtp_host, smtp_port, smtp_security };
         // A scene never writes to the Keychain.
         if self.scene {
             return self.finish_add(cfg, password, Ok(()));
@@ -913,7 +1028,149 @@ impl State {
     fn open_prefs(&mut self) {
         self.prefs_open = true;
         self.drawer = false;
+        self.load_smtp_edits();
         self.refresh_storage();
+    }
+
+    /// Fills Settings › Accounts from the saved accounts.
+    fn load_smtp_edits(&mut self) {
+        self.smtp_edits = self
+            .accounts
+            .iter()
+            .map(|a| SmtpEdit {
+                id: a.cfg.id,
+                host: TextEdit::new(&a.cfg.smtp_host),
+                port: TextEdit::new(a.cfg.smtp_port.to_string()),
+                security: a.cfg.smtp_security,
+                msg: None,
+            })
+            .collect();
+    }
+
+    fn set_smtp_security(&mut self, i: usize, to: Security) {
+        if let Some(e) = self.smtp_edits.get_mut(i) {
+            pick_security(&mut e.port, &mut e.security, to);
+        }
+    }
+
+    /// Saves one account's outgoing server from Settings › Accounts, focusing the field that
+    /// failed validation (when there is a `tx`).
+    fn save_smtp(&mut self, i: usize, tx: Option<&mut Tx>) {
+        let Some(e) = self.smtp_edits.get(i) else { return };
+        let id = e.id;
+        let res = parse_smtp(&e.host.text, &e.port.text).and_then(|(host, port)| {
+            let conn = self.db.as_ref().ok_or("The mail database is not open.")?;
+            db::update_smtp(conn, id, &host, port, e.security).map_err(|e| format!("Could not save: {e}"))?;
+            Ok(format!("Saved: {host}:{port} ({})", e.security.label()))
+        });
+        let ok = res.is_ok();
+        if let (Err(_), Some(tx)) = (&res, tx)
+            && parse_smtp(&e.host.text, &e.port.text).is_err()
+        {
+            let field = if parse_smtp(&e.host.text, "1").is_err() { "host" } else { "port" };
+            tx.focus(format!("smtp-{field}-{id}"), true);
+        }
+        if let Some(e) = self.smtp_edits.get_mut(i) {
+            e.msg = Some(res);
+        }
+        if ok {
+            self.reload_accounts();
+        }
+    }
+
+    fn open_compose(&mut self) {
+        if self.compose.open || self.account().is_none() {
+            return;
+        }
+        self.compose = Compose { open: true, ..Compose::default() };
+        self.drawer = false;
+    }
+
+    /// Closes the compose modal and drops the draft, unless a send is in flight.
+    fn close_compose(&mut self) {
+        if !self.compose.sending {
+            self.compose = Compose::default();
+        }
+    }
+
+    /// Validates and builds the message, then sends it on a background thread. Scenes and
+    /// headless runs never go to the network: the message is only stored as sent.
+    fn send_compose(&mut self) {
+        if self.compose.sending {
+            return;
+        }
+        let Some(acct) = self.account().map(|a| a.cfg.clone()) else {
+            self.compose.error = Some("Add an account first.".into());
+            return;
+        };
+        let c = &self.compose;
+        let built = (|| {
+            let to = crate::parse_addresses(&c.to.text)?;
+            if to.is_empty() {
+                return Err("Add at least one recipient in To.".to_string());
+            }
+            let cc = crate::parse_addresses(&c.cc.text)?;
+            let (_, raw) = crate::build_message(&acct.name, &acct.email, &to, &cc, c.subject.text.trim(), &c.body.text, unix_now())?;
+            let mut rcpts: Vec<String> = Vec::new();
+            for a in to.into_iter().chain(cc) {
+                if !rcpts.iter().any(|r| r.eq_ignore_ascii_case(&a)) {
+                    rcpts.push(a);
+                }
+            }
+            Ok((rcpts, raw))
+        })();
+        let (rcpts, raw) = match built {
+            Ok(v) => v,
+            Err(e) => {
+                self.compose.error = Some(e);
+                return;
+            }
+        };
+        let offline = self.scene || rune::is_headless();
+        let loc = self.loc.clone();
+        let id = acct.id;
+        // Ok(None): sent and stored. Ok(Some(e)): sent, but the copy could not be stored.
+        let work = move || -> Result<Option<String>, String> {
+            if !offline {
+                load_password(&acct).and_then(|pw| crate::send_mail(&acct, &pw, &rcpts, &raw))?;
+            }
+            let stored = db::open(&loc).map_err(|e| format!("Could not open the mail database: {e}")).and_then(|conn| save_sent_copy(&conn, &acct, &raw));
+            Ok(stored.err())
+        };
+        let Some(h) = self.handle.clone().filter(|_| !rune::is_headless()) else {
+            if offline {
+                let res = work();
+                self.finish_send(id, res);
+            } else {
+                self.compose.error = Some("Not ready to send yet. Try again in a moment.".into());
+            }
+            return;
+        };
+        self.compose.sending = true;
+        self.compose.error = None;
+        let spawned = rune::task::spawn("send", move || {
+            let res = work();
+            h.update(move |s, _| s.finish_send(id, res));
+        });
+        if let Err(e) = spawned {
+            self.compose.sending = false;
+            self.compose.error = Some(format!("Could not start sending: {e}"));
+        }
+    }
+
+    fn finish_send(&mut self, id: i64, res: Result<Option<String>, String>) {
+        self.compose.sending = false;
+        match res {
+            Err(e) => self.compose.error = Some(e),
+            Ok(warning) => {
+                self.compose = Compose::default();
+                self.sent_note = Some(None);
+                if let Some(w) = warning {
+                    self.notice = Some(format!("Sent, but {}", w.to_lowercase()));
+                }
+                self.fetched_some(id);
+            }
+        }
     }
 
     /// Recomputes Settings › Storage on a background thread (inline when headless).
@@ -1005,7 +1262,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             tx.wake_after(Duration::from_secs_f64(due - now));
         }
     }
-    for (slot, secs) in [(s.undo.as_mut().map(|u| &mut u.at), 5.0), (s.copied.as_mut(), 2.0)] {
+    if s.follow_smtp_host() {
+        changed = true;
+    }
+    for (slot, secs) in [(s.undo.as_mut().map(|u| &mut u.at), 5.0), (s.copied.as_mut(), 2.0), (s.sent_note.as_mut(), 3.0)] {
         let Some(at) = slot else { continue };
         match *at {
             None => {
@@ -1024,6 +1284,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.copied = None;
         changed = true;
     }
+    if s.sent_note.flatten().is_some_and(|t| now - t >= 3.0) {
+        s.sent_note = None;
+        changed = true;
+    }
     changed
 }
 
@@ -1033,7 +1297,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus("search", true);
         return true;
     }
-    if tx.text_focused() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || s.form.open || s.show_source || s.show_settings || s.prefs_open || s.drawer_shown() {
+    if tx.text_focused() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || s.form.open || s.compose.open || s.show_source || s.show_settings || s.prefs_open || s.drawer_shown() {
         return false;
     }
     match &ev.key {
@@ -1044,6 +1308,8 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "s" => s.toggle_star(),
             "u" => s.toggle_read(),
             "c" => s.copy_code(tx),
+            // `c` already copies a code, so compose is `n` (new message).
+            "n" => s.open_compose(),
             _ => return false,
         },
         Key::Down => s.step(1, tx),
@@ -1062,7 +1328,7 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key != Key::Escape || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
         return false;
     }
-    if s.form.open || s.show_settings || s.show_source || s.prefs_open || s.drawer_shown() {
+    if s.form.open || s.compose.open || s.show_settings || s.show_source || s.prefs_open || s.drawer_shown() {
         return false;
     }
     if !s.search.text.is_empty() || !s.applied_search.is_empty() {
@@ -1107,7 +1373,11 @@ fn scene_empty(s: &mut State) {
 }
 
 fn demo_account(name: &str, email: &str, protocol: Protocol, host: &str, folder: PathBuf) -> Account {
+    let (smtp_host, smtp_port, smtp_security) = smtp_defaults(email, host);
     Account {
+        smtp_host,
+        smtp_port,
+        smtp_security,
         id: 0,
         name: name.into(),
         email: email.into(),
@@ -1138,6 +1408,11 @@ fn scene_two_accounts(s: &mut State) {
         for (n, (name, addr, subject)) in [("Alice", "alice@example.com", "Quarterly numbers"), ("Bob", "bob@example.com", "Lunch on Friday?"), ("Build Bot", "bot@example.com", "Nightly build passed")].into_iter().enumerate() {
             let n = n as i64;
             db::insert_derived(conn, work, &n.to_string(), &PathBuf::from(format!("/tmp/Work/{n}.eml")), &msg(n, name, addr, subject, &format!("{subject}. Hello, this is message {n}.")))?;
+        }
+        for (n, (to, subject)) in [("carol@example.com", "Re: Quarterly numbers"), ("dave@example.com", "Slides for Monday")].into_iter().enumerate() {
+            let n = n as i64 + 20;
+            let d = crate::Derived { to_addr: to.into(), ..msg(n, "Work", "me@work.example", subject, &format!("{subject}. Sent from the app."))};
+            db::insert_derived(conn, work, &format!("sent-{n}"), &PathBuf::from(format!("/tmp/Work/sent-{n}.eml")), &d)?;
         }
         db::set_sync_result(conn, work, Some(3), Some(1_790_000_000), None)?;
         db::refresh_stats(conn, work)?;
@@ -1190,6 +1465,10 @@ fn scene_redesign(s: &mut State) {
     for n in 0..8 {
         mails.push((format!("bounce-{n}"), bounce(n, now - 3600 * (n as i64 * 7 + 1))));
     }
+    // Two sent mails: one synced from the server's Sent mailbox, one sent from the app.
+    let sent = |id: &str, to: &str, subject: &str, ts: i64, body: &str| plain(id, "Lei <lei@example.net>", subject, ts, body).replacen("To: lei@example.net", &format!("To: {to}"), 1);
+    mails.push(("sent-1".into(), sent("sent-1", "alice@example.com", "Re: Quarterly numbers", now - 3600, "Thanks Alice, the numbers look right to me.")));
+    mails.push(("local-1".into(), sent("local-1", "bob@example.com", "Re: Lunch on Friday?", now - 2 * 86_400, "Friday at noon works. See you there!")));
     let Some(conn) = &s.db else { return };
     let res = (|| -> db::Result<i64> {
         let id = db::insert_account(conn, &demo_account("Lei", "lei@example.net", Protocol::Imap, "imap.example.net", folder.clone()))?;
@@ -1221,6 +1500,12 @@ fn scene_add_dialog_pop(s: &mut State) {
     s.choose(Provider::Pop);
 }
 
+/// The redesign mailbox with the compose modal open.
+fn scene_compose(s: &mut State) {
+    scene_redesign(s);
+    s.open_compose();
+}
+
 type Scene = (&'static str, fn(&mut State));
 
 /// Every scene starts with [`scene_empty`], which moves onto an in-memory database.
@@ -1230,6 +1515,7 @@ const SCENES: &[Scene] = &[
     ("add-dialog-tiles", scene_add_dialog_tiles),
     ("add-dialog-pop", scene_add_dialog_pop),
     ("redesign", scene_redesign),
+    ("compose", scene_compose),
 ];
 
 /// Height of the app-drawn titlebar band, in points.
@@ -1272,6 +1558,7 @@ mod tests {
             id,
             from_name: String::new(),
             from_addr: String::new(),
+            to_addr: String::new(),
             subject: String::new(),
             preview: String::new(),
             ts,
@@ -1375,6 +1662,111 @@ mod tests {
         let ts = 1_796_292_000;
         let raw = format!("Date: {}\r\nSubject: x\r\n\r\nbody", rfc822(ts));
         assert_eq!(crate::derive(raw.as_bytes(), 0).ts, ts);
+    }
+
+    /// A scene state with one account whose folder is a fresh temp dir (sends stay offline).
+    fn offline_state(name: &str) -> (State, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lec-ui-test-{name}-{}-{}", std::process::id(), crate::random_token()));
+        let mut s = State::new(db::memory_location(), None);
+        s.scene = true;
+        let a = demo_account("Lei", "lei@example.net", Protocol::Imap, "imap.example.net", dir.clone());
+        db::insert_account(s.db.as_ref().unwrap(), &a).unwrap();
+        s.reload_accounts();
+        s.select(0);
+        (s, dir)
+    }
+
+    #[test]
+    fn compose_validates_then_stores_the_sent_copy() {
+        let (mut s, dir) = offline_state("compose");
+        s.open_compose();
+        assert!(s.compose.open);
+        s.compose.to = TextEdit::new("not an address");
+        s.send_compose();
+        assert!(s.compose.open && s.compose.error.as_deref().is_some_and(|e| e.contains("not an address")));
+        s.compose.to = TextEdit::new("");
+        s.send_compose();
+        assert!(s.compose.error.as_deref().is_some_and(|e| e.contains("recipient")));
+        s.compose.subject = TextEdit::new("Line\nbreak");
+        s.compose.to = TextEdit::new("bob@example.com");
+        s.send_compose();
+        assert!(s.compose.error.as_deref().is_some_and(|e| e.contains("Subject")));
+
+        s.compose.subject = TextEdit::new("Hello Bob");
+        s.compose.cc = TextEdit::new("Carol <carol@example.org>");
+        s.compose.body = TextEdit::new("Hi!\nSee you.");
+        s.send_compose();
+        assert!(!s.compose.open, "closed on success");
+        assert_eq!(s.sent_note, Some(None));
+        assert_eq!(s.accounts[0].stats.sent, 1);
+        s.set_prefs(|p| p.view = View::Sent);
+        assert_eq!(s.rows.len(), 1);
+        assert_eq!((s.rows[0].subject.as_str(), s.rows[0].to_addr.as_str()), ("Hello Bob", "bob@example.com"));
+        s.open_message(s.rows[0].id);
+        let d = s.open.as_ref().unwrap();
+        assert!(!d.file_missing && d.uid.starts_with("local-") && d.body.contains("See you."));
+        assert!(d.raw.contains("Cc: carol@example.org"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn compose_cannot_be_closed_while_sending() {
+        let (mut s, _) = offline_state("sending");
+        s.open_compose();
+        s.compose.sending = true;
+        s.close_compose();
+        assert!(s.compose.open);
+        s.finish_send(s.accounts[0].cfg.id, Err("Login failed: AUTH: 535 bad credentials".into()));
+        assert!(s.compose.open && !s.compose.sending);
+        assert_eq!(s.compose.error.as_deref(), Some("Login failed: AUTH: 535 bad credentials"));
+        s.close_compose();
+        assert!(!s.compose.open);
+    }
+
+    #[test]
+    fn the_add_form_outgoing_server_follows_the_incoming_one_until_edited() {
+        let mut s = State::new(db::memory_location(), None);
+        s.choose(Provider::Imap);
+        s.form.host = TextEdit::new("imap.x.com");
+        assert!(s.follow_smtp_host());
+        assert_eq!(&*s.form.smtp_host.text, "smtp.x.com");
+        s.form.host = TextEdit::new("imap.y.com");
+        s.follow_smtp_host();
+        assert_eq!(&*s.form.smtp_host.text, "smtp.y.com");
+        s.form.smtp_host = TextEdit::new("out.y.com");
+        s.form.host = TextEdit::new("imap.z.com");
+        assert!(!s.follow_smtp_host(), "an edited server is kept");
+        assert_eq!(&*s.form.smtp_host.text, "out.y.com");
+        // The security choice moves a default port along, not a custom one.
+        s.set_form_security(Security::StartTls);
+        assert_eq!(&*s.form.smtp_port.text, "587");
+        s.form.smtp_port = TextEdit::new("2525");
+        s.set_form_security(Security::Tls);
+        assert_eq!(&*s.form.smtp_port.text, "2525");
+        // Google is fixed and never follows.
+        s.choose(Provider::Google);
+        assert!(!s.follow_smtp_host());
+    }
+
+    #[test]
+    fn settings_accounts_validates_and_saves_the_outgoing_server() {
+        let (mut s, _) = offline_state("smtp-settings");
+        s.open_prefs();
+        assert_eq!(s.smtp_edits.len(), 1);
+        assert_eq!(&*s.smtp_edits[0].host.text, "smtp.example.net");
+        s.smtp_edits[0].host = TextEdit::new("");
+        s.save_smtp(0, None);
+        assert!(matches!(&s.smtp_edits[0].msg, Some(Err(_))));
+        s.smtp_edits[0].host = TextEdit::new("mail.example.net");
+        s.smtp_edits[0].port = TextEdit::new("0");
+        s.save_smtp(0, None);
+        assert!(matches!(&s.smtp_edits[0].msg, Some(Err(_))));
+        s.set_smtp_security(0, Security::StartTls);
+        s.smtp_edits[0].port = TextEdit::new("587");
+        s.save_smtp(0, None);
+        assert!(matches!(&s.smtp_edits[0].msg, Some(Ok(_))));
+        let cfg = &s.accounts[0].cfg;
+        assert_eq!((cfg.smtp_host.as_str(), cfg.smtp_port, cfg.smtp_security), ("mail.example.net", 587, Security::StartTls));
     }
 
     /// Applying any scene to a state on a real database file leaves the file's rows alone.

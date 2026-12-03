@@ -10,15 +10,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, ToSql, params};
 use serde::Deserialize;
 
-use crate::{Account, Protocol, derive};
+use crate::{Account, Protocol, Security, derive};
 
 pub type Result<T> = rusqlite::Result<T>;
 
 /// Where the database lives: a file path, or a shared in-memory database URI.
 pub type Location = String;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
+/// The version 1 schema. Newer versions are applied on top of it by [`migrate`].
 const SCHEMA: &str = "
 CREATE TABLE accounts(
     id INTEGER PRIMARY KEY,
@@ -84,6 +85,29 @@ CREATE INDEX messages_from ON messages(account_id, from_addr);
 CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
+/// Version 2, additive: outgoing (SMTP) settings per account, and a folder per message
+/// (`INBOX` or `SENT`). Message-IDs are unique per folder, so a message sent to yourself shows
+/// in both. Sent rows keep `UNIQUE(account_id, uid)` with prefixed uids (see [`folder_of`]).
+const SCHEMA_V2: &str = "
+ALTER TABLE accounts ADD COLUMN smtp_host TEXT NOT NULL DEFAULT '';
+ALTER TABLE accounts ADD COLUMN smtp_port INTEGER NOT NULL DEFAULT 465;
+ALTER TABLE accounts ADD COLUMN smtp_security TEXT NOT NULL DEFAULT 'tls';
+ALTER TABLE account_stats ADD COLUMN sent INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN folder TEXT NOT NULL DEFAULT 'INBOX';
+DROP INDEX messages_message_id;
+CREATE UNIQUE INDEX messages_message_id ON messages(account_id, folder, message_id) WHERE message_id <> '';
+CREATE INDEX messages_folder ON messages(account_id, folder, deleted, ts);
+";
+
+pub const INBOX: &str = "INBOX";
+pub const SENT: &str = "SENT";
+
+/// The folder a message id belongs to: `sent-<uid>` (the server's Sent mailbox) and
+/// `local-<id>` (a copy saved when sending) are Sent, everything else is the inbox.
+pub fn folder_of(uid: &str) -> &'static str {
+    if uid.starts_with("sent-") || uid.starts_with("local-") { SENT } else { INBOX }
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
@@ -129,10 +153,28 @@ pub fn open(loc: &str) -> Result<Connection> {
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version < 1 {
-        conn.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
+    if version >= SCHEMA_VERSION {
+        return Ok(());
     }
-    Ok(())
+    // Every step in one transaction: a failure leaves the database as it was.
+    let tx = conn.unchecked_transaction()?;
+    if version < 1 {
+        tx.execute_batch(SCHEMA)?;
+    }
+    if version < 2 {
+        tx.execute_batch(SCHEMA_V2)?;
+        // Existing accounts get the outgoing server guessed from their incoming one.
+        let rows: Vec<(i64, String, String)> = {
+            let mut st = tx.prepare("SELECT id, email, host FROM accounts")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_>>()?
+        };
+        for (id, email, host) in rows {
+            let (h, port, sec) = crate::smtp_defaults(&email, &host);
+            tx.execute("UPDATE accounts SET smtp_host = ?2, smtp_port = ?3, smtp_security = ?4 WHERE id = ?1", params![id, h, port, sec.as_str()])?;
+        }
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()
 }
 
 // ---------- Accounts ----------
@@ -142,7 +184,10 @@ fn protocol_of(s: &str) -> Protocol {
 }
 
 pub fn accounts(conn: &Connection) -> Result<Vec<Account>> {
-    let mut st = conn.prepare("SELECT id, name, email, protocol, host, port, username, folder, keychain_service FROM accounts ORDER BY id")?;
+    let mut st = conn.prepare(
+        "SELECT id, name, email, protocol, host, port, username, folder, keychain_service, smtp_host, smtp_port, smtp_security
+         FROM accounts ORDER BY id",
+    )?;
     st.query_map([], |r| {
         Ok(Account {
             id: r.get(0)?,
@@ -154,6 +199,9 @@ pub fn accounts(conn: &Connection) -> Result<Vec<Account>> {
             username: r.get(6)?,
             folder: PathBuf::from(r.get::<_, String>(7)?),
             service: r.get(8)?,
+            smtp_host: r.get(9)?,
+            smtp_port: r.get(10)?,
+            smtp_security: Security::parse(&r.get::<_, String>(11)?),
         })
     })?
     .collect()
@@ -162,13 +210,35 @@ pub fn accounts(conn: &Connection) -> Result<Vec<Account>> {
 /// Saves a new account and returns its id.
 pub fn insert_account(conn: &Connection, a: &Account) -> Result<i64> {
     conn.execute(
-        "INSERT INTO accounts(name, email, protocol, host, port, username, folder, keychain_service, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![a.name, a.email, a.protocol.name(), a.host, a.port, a.username, a.folder.to_string_lossy(), a.service, now()],
+        "INSERT INTO accounts(name, email, protocol, host, port, username, folder, keychain_service, created_at, smtp_host, smtp_port, smtp_security)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            a.name,
+            a.email,
+            a.protocol.name(),
+            a.host,
+            a.port,
+            a.username,
+            a.folder.to_string_lossy(),
+            a.service,
+            now(),
+            a.smtp_host,
+            a.smtp_port,
+            a.smtp_security.as_str()
+        ],
     )?;
     let id = conn.last_insert_rowid();
     conn.execute("INSERT OR IGNORE INTO account_stats(account_id) VALUES (?1)", [id])?;
     Ok(id)
+}
+
+/// Changes an account's outgoing server. The password stays where it is.
+pub fn update_smtp(conn: &Connection, account: i64, host: &str, port: u16, security: Security) -> Result<()> {
+    conn.execute(
+        "UPDATE accounts SET smtp_host = ?2, smtp_port = ?3, smtp_security = ?4 WHERE id = ?1",
+        params![account, host, port, security.as_str()],
+    )?;
+    Ok(())
 }
 
 /// An account as `accounts.json` stored it.
@@ -201,7 +271,11 @@ pub fn import_accounts_json(conn: &Connection, json: &Path) -> std::result::Resu
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let mut n = 0;
     for j in list {
+        let (smtp_host, smtp_port, smtp_security) = crate::smtp_defaults(&j.email, &j.host);
         let a = Account {
+            smtp_host,
+            smtp_port,
+            smtp_security,
             id: 0,
             service: Account::service_for(j.protocol, &j.username, &j.host, j.port),
             name: j.name,
@@ -236,10 +310,10 @@ pub fn has_uid(conn: &Connection, account: i64, uid: &str) -> Result<bool> {
         .map(|r| r.is_some())
 }
 
-/// Inserts a row with precomputed fields. Returns true when a new visible message was
-/// added, false for a duplicate:
+/// Inserts a row with precomputed fields, in the folder its uid names ([`folder_of`]).
+/// Returns true when a new visible message was added, false for a duplicate:
 /// - same uid or path: nothing is inserted;
-/// - same Message-ID under another uid: a hidden row (deleted, empty Message-ID) is inserted
+/// - same Message-ID in the same folder under another uid: a hidden row (deleted, empty Message-ID) is inserted
 ///   for this uid and path, so the file is never downloaded or parsed again.
 pub fn insert_derived(conn: &Connection, account: i64, uid: &str, path: &Path, d: &derive::Derived) -> Result<bool> {
     if insert_row(conn, account, uid, path, d, &d.message_id, false)? {
@@ -259,8 +333,8 @@ pub fn insert_derived(conn: &Connection, account: i64, uid: &str, path: &Path, d
 fn insert_row(conn: &Connection, account: i64, uid: &str, path: &Path, d: &derive::Derived, message_id: &str, deleted: bool) -> Result<bool> {
     let n = conn.execute(
         "INSERT OR IGNORE INTO messages(account_id, uid, path, message_id, from_name, from_addr, to_addr, subject, preview, ts,
-            is_bounce, bounce_recipient, bounce_reason, code, code_expires_at, has_attachment, search_text, deleted)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            is_bounce, bounce_recipient, bounce_reason, code, code_expires_at, has_attachment, search_text, deleted, folder, read)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
         params![
             account,
             uid,
@@ -280,6 +354,9 @@ fn insert_row(conn: &Connection, account: i64, uid: &str, path: &Path, d: &deriv
             d.has_attachment,
             d.search_text,
             deleted,
+            folder_of(uid),
+            // Your own sent mail is never unread.
+            folder_of(uid) == SENT,
         ],
     )?;
     Ok(n == 1)
@@ -334,7 +411,8 @@ pub fn set_sync_result(conn: &Connection, account: i64, server_total: Option<i64
     Ok(())
 }
 
-/// The stats job: recounts an account's messages into `account_stats`.
+/// The stats job: recounts an account's messages into `account_stats`. Every count is of the
+/// inbox, except `sent`.
 pub fn refresh_stats(conn: &Connection, account: i64) -> Result<()> {
     conn.execute("INSERT OR IGNORE INTO account_stats(account_id) VALUES (?1)", [account])?;
     conn.execute(
@@ -342,7 +420,8 @@ pub fn refresh_stats(conn: &Connection, account: i64) -> Result<()> {
             (downloaded, unread, starred, codes, bounces, attachments) = (
                 SELECT count(*), coalesce(sum(read = 0), 0), coalesce(sum(starred), 0), count(code),
                        coalesce(sum(is_bounce), 0), coalesce(sum(has_attachment), 0)
-                FROM messages WHERE account_id = ?1 AND deleted = 0),
+                FROM messages WHERE account_id = ?1 AND deleted = 0 AND folder = 'INBOX'),
+            sent = (SELECT count(*) FROM messages WHERE account_id = ?1 AND deleted = 0 AND folder = 'SENT'),
             updated_at = ?2
          WHERE account_id = ?1",
         params![account, now()],
@@ -380,6 +459,8 @@ pub struct Stats {
     pub codes: i64,
     pub bounces: i64,
     pub attachments: i64,
+    /// Undeleted messages in the Sent folder.
+    pub sent: i64,
     pub last_sync: Option<i64>,
     pub last_error: Option<String>,
     pub updated_at: Option<i64>,
@@ -388,7 +469,7 @@ pub struct Stats {
 /// The cached stats for an account (all zero before the first stats job).
 pub fn stats(conn: &Connection, account: i64) -> Result<Stats> {
     conn.query_row(
-        "SELECT server_total, downloaded, unread, starred, codes, bounces, attachments, last_sync, last_error, updated_at
+        "SELECT server_total, downloaded, unread, starred, codes, bounces, attachments, last_sync, last_error, updated_at, sent
          FROM account_stats WHERE account_id = ?1",
         [account],
         |r| {
@@ -403,6 +484,7 @@ pub fn stats(conn: &Connection, account: i64) -> Result<Stats> {
                 last_sync: r.get(7)?,
                 last_error: r.get(8)?,
                 updated_at: r.get(9)?,
+                sent: r.get(10)?,
             })
         },
     )
@@ -419,6 +501,14 @@ pub enum View {
     Codes,
     Bounces,
     Attachments,
+    /// The Sent folder; every other view is of the inbox.
+    Sent,
+}
+
+impl View {
+    pub fn folder(self) -> &'static str {
+        if self == View::Sent { SENT } else { INBOX }
+    }
 }
 
 /// Date filter, in local time.
@@ -462,6 +552,8 @@ pub struct Row {
     pub id: i64,
     pub from_name: String,
     pub from_addr: String,
+    /// The first recipient; the Sent list shows it in place of the sender.
+    pub to_addr: String,
     pub subject: String,
     pub preview: String,
     pub ts: i64,
@@ -476,13 +568,15 @@ fn like(s: &str) -> String {
     format!("%{}%", s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
 }
 
-/// The messages matching `q`, and how many undeleted messages the account has in all.
+/// The messages matching `q`, and how many undeleted messages the view's folder has in all.
 pub fn query(conn: &Connection, q: &Query) -> Result<(Vec<Row>, usize)> {
-    let mut wh: Vec<String> = vec!["account_id = ?".into(), "deleted = 0".into()];
-    let mut args: Vec<Box<dyn ToSql>> = vec![Box::new(q.account)];
+    let folder = q.view.folder();
+    let sent = q.view == View::Sent;
+    let mut wh: Vec<String> = vec!["account_id = ?".into(), "deleted = 0".into(), "folder = ?".into()];
+    let mut args: Vec<Box<dyn ToSql>> = vec![Box::new(q.account), Box::new(folder)];
     wh.push(
         match q.view {
-            View::All => "1",
+            View::All | View::Sent => "1",
             View::Unread => "read = 0",
             View::Starred => "starred = 1",
             View::Codes => "code IS NOT NULL",
@@ -512,6 +606,8 @@ pub fn query(conn: &Connection, q: &Query) -> Result<(Vec<Row>, usize)> {
             Some(("has", "attachment")) => ("has_attachment = 1", None),
             Some(("is", "unread")) => ("read = 0", None),
             Some(("is", "starred")) => ("starred = 1", None),
+            // In Sent, a word also matches the recipient.
+            _ if sent => ("(search_text LIKE ? ESCAPE '\\' OR to_addr LIKE ? ESCAPE '\\')", Some(lower.as_str())),
             _ => ("search_text LIKE ? ESCAPE '\\'", Some(lower.as_str())),
         };
         for _ in 0..cond.matches('?').count() {
@@ -522,11 +618,13 @@ pub fn query(conn: &Connection, q: &Query) -> Result<(Vec<Row>, usize)> {
     let order = match q.sort {
         Sort::Newest => "ts DESC, id DESC",
         Sort::Oldest => "ts ASC, id ASC",
+        // Sent mail is sorted by recipient.
+        Sort::SenderAz if sent => "lower(to_addr) ASC, ts DESC",
         Sort::SenderAz => "lower(coalesce(nullif(from_name, ''), from_addr)) ASC, ts DESC",
         Sort::UnreadFirst => "read ASC, ts DESC, id DESC",
     };
     let sql = format!(
-        "SELECT id, from_name, from_addr, subject, preview, ts, read, starred, is_bounce, code, has_attachment
+        "SELECT id, from_name, from_addr, subject, preview, ts, read, starred, is_bounce, code, has_attachment, to_addr
          FROM messages WHERE {} ORDER BY {order}",
         wh.join(" AND ")
     );
@@ -545,10 +643,12 @@ pub fn query(conn: &Connection, q: &Query) -> Result<(Vec<Row>, usize)> {
                 is_bounce: r.get(8)?,
                 code: r.get(9)?,
                 has_attachment: r.get(10)?,
+                to_addr: r.get(11)?,
             })
         })?
         .collect::<Result<Vec<_>>>()?;
-    let total: i64 = conn.query_row("SELECT count(*) FROM messages WHERE account_id = ?1 AND deleted = 0", [q.account], |r| r.get(0))?;
+    let total: i64 =
+        conn.query_row("SELECT count(*) FROM messages WHERE account_id = ?1 AND deleted = 0 AND folder = ?2", params![q.account, folder], |r| r.get(0))?;
     Ok((rows, total as usize))
 }
 
@@ -561,6 +661,8 @@ pub struct Detail {
     pub path: PathBuf,
     pub message_id: String,
     pub to_addr: String,
+    /// `INBOX` or `SENT`.
+    pub folder: String,
     pub deleted: bool,
     pub bounce_recipient: Option<String>,
     pub bounce_reason: Option<String>,
@@ -576,7 +678,7 @@ pub fn message(conn: &Connection, id: i64) -> Result<Option<Detail>> {
     let found = conn
         .query_row(
             "SELECT id, from_name, from_addr, subject, preview, ts, read, starred, is_bounce, code, has_attachment,
-                    account_id, uid, path, message_id, to_addr, deleted, bounce_recipient, bounce_reason, code_expires_at
+                    account_id, uid, path, message_id, to_addr, deleted, bounce_recipient, bounce_reason, code_expires_at, folder
              FROM messages WHERE id = ?1",
             [id],
             |r| {
@@ -593,6 +695,7 @@ pub fn message(conn: &Connection, id: i64) -> Result<Option<Detail>> {
                         is_bounce: r.get(8)?,
                         code: r.get(9)?,
                         has_attachment: r.get(10)?,
+                        to_addr: r.get(15)?,
                     },
                     account_id: r.get(11)?,
                     uid: r.get(12)?,
@@ -603,6 +706,7 @@ pub fn message(conn: &Connection, id: i64) -> Result<Option<Detail>> {
                     bounce_recipient: r.get(17)?,
                     bounce_reason: r.get(18)?,
                     code_expires_at: r.get(19)?,
+                    folder: r.get(20)?,
                     body: String::new(),
                     raw: String::new(),
                     file_missing: false,
@@ -625,11 +729,11 @@ pub fn message(conn: &Connection, id: i64) -> Result<Option<Detail>> {
     }))
 }
 
-/// The `n` most frequent senders of undeleted mail: (name, address, count).
+/// The `n` most frequent senders of undeleted inbox mail: (name, address, count).
 pub fn top_senders(conn: &Connection, account: i64, n: usize) -> Result<Vec<(String, String, i64)>> {
     let mut st = conn.prepare(
         "SELECT max(from_name), from_addr, count(*) AS c FROM messages
-         WHERE account_id = ?1 AND deleted = 0 AND from_addr <> ''
+         WHERE account_id = ?1 AND deleted = 0 AND folder = 'INBOX' AND from_addr <> ''
          GROUP BY lower(from_addr) ORDER BY c DESC, from_addr ASC LIMIT ?2",
     )?;
     st.query_map(params![account, n as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
@@ -740,4 +844,71 @@ pub fn storage_info(loc: &str) -> Result<StorageInfo> {
 /// Seconds to add to a UTC time to get local time, as of now.
 pub fn utc_offset(conn: &Connection) -> Result<i64> {
     conn.query_row("SELECT unixepoch('now', 'localtime') - unixepoch('now')", [], |r| r.get(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A version 1 database with accounts and messages, as the last release left it.
+    fn v1(loc: &str) -> Connection {
+        let conn = Connection::open_with_flags(loc, OpenFlags::default() | OpenFlags::SQLITE_OPEN_URI).unwrap();
+        conn.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = 1; COMMIT;")).unwrap();
+        for (id, email, host, proto) in [(1, "me@gmail.com", "imap.gmail.com", "IMAP"), (2, "me@x.com", "imap.x.com", "IMAP"), (3, "me@y.org", "pop3.y.org", "POP3"), (4, "me@z.net", "mail.z.net", "POP3")] {
+            conn.execute(
+                "INSERT INTO accounts(id, name, email, protocol, host, port, username, folder, keychain_service, created_at) VALUES (?1, 'n', ?2, ?3, ?4, 993, ?2, '/tmp/f', 'svc', 0)",
+                params![id, email, proto, host],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO account_stats(account_id, downloaded) VALUES (?1, 1)", [id]).unwrap();
+        }
+        conn.execute("INSERT INTO messages(account_id, uid, path, message_id, subject, starred) VALUES (2, '7', '/tmp/f/7.eml', '<a@x>', 'Old', 1)", []).unwrap();
+        conn
+    }
+
+    #[test]
+    fn version_1_is_migrated_in_place_with_outgoing_defaults() {
+        let loc = memory_location();
+        let _keep = v1(&loc);
+        let conn = open(&loc).unwrap();
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let smtp: Vec<(String, u16, Security)> = accounts(&conn).unwrap().into_iter().map(|a| (a.smtp_host, a.smtp_port, a.smtp_security)).collect();
+        assert_eq!(
+            smtp,
+            [
+                ("smtp.gmail.com".into(), 465, Security::Tls),
+                ("smtp.x.com".into(), 465, Security::Tls),
+                ("smtp.y.org".into(), 465, Security::Tls),
+                ("mail.z.net".into(), 465, Security::Tls),
+            ]
+        );
+        // The old message is kept, in the inbox, with its flags.
+        let (folder, starred, subject): (String, bool, String) =
+            conn.query_row("SELECT folder, starred, subject FROM messages WHERE uid = '7'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((folder.as_str(), starred, subject.as_str()), (INBOX, true, "Old"));
+        // Message-IDs are now unique per folder: the same one may also be in Sent.
+        let d = derive::Derived { message_id: "<a@x>".into(), ..Default::default() };
+        assert!(insert_derived(&conn, 2, "sent-1", Path::new("/tmp/f/sent-1.eml"), &d).unwrap());
+        assert!(!insert_derived(&conn, 2, "8", Path::new("/tmp/f/8.eml"), &d).unwrap(), "still unique within the inbox");
+        // Opening again changes nothing.
+        drop(conn);
+        let again = open(&loc).unwrap();
+        assert_eq!(accounts(&again).unwrap().len(), 4);
+        let n: i64 = again.query_row("SELECT count(*) FROM messages", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn a_failed_migration_leaves_version_1_untouched() {
+        let loc = memory_location();
+        let keep = v1(&loc);
+        // A column the migration adds already exists: the ALTER fails and everything rolls back.
+        keep.execute_batch("ALTER TABLE messages ADD COLUMN folder TEXT").unwrap();
+        assert!(open(&loc).is_err());
+        let version: i64 = keep.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(version, 1);
+        let cols: i64 = keep.query_row("SELECT count(*) FROM pragma_table_info('accounts') WHERE name = 'smtp_host'", [], |r| r.get(0)).unwrap();
+        assert_eq!(cols, 0);
+    }
 }

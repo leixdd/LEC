@@ -1,4 +1,5 @@
-//! Mail logic: POP3 and IMAP over TLS, `.eml` storage, message summaries and account config.
+//! Mail logic: POP3 and IMAP over TLS, sending over SMTP, `.eml` storage, message summaries
+//! and account config.
 //! The UI lives in `main.rs`.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -189,8 +190,66 @@ impl Protocol {
     }
 }
 
+/// How the outgoing (SMTP) connection is encrypted.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Security {
+    /// TLS from the first byte (port 465).
+    #[default]
+    Tls,
+    /// Plain connection upgraded with STARTTLS before login (port 587).
+    StartTls,
+}
+
+impl Security {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Security::Tls => "tls",
+            Security::StartTls => "starttls",
+        }
+    }
+    /// Anything but `starttls` is TLS.
+    pub fn parse(s: &str) -> Security {
+        if s.eq_ignore_ascii_case("starttls") { Security::StartTls } else { Security::Tls }
+    }
+    pub fn default_port(self) -> u16 {
+        match self {
+            Security::Tls => 465,
+            Security::StartTls => 587,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Security::Tls => "SSL/TLS",
+            Security::StartTls => "STARTTLS",
+        }
+    }
+}
+
+pub const GMAIL_SMTP: &str = "smtp.gmail.com";
+
+/// The outgoing server to suggest for an account: Gmail's for Gmail (by incoming host or email
+/// domain); otherwise the incoming host with a leading `imap.`, `pop3.` or `pop.` replaced by
+/// `smtp.` (any other host is kept as is), or `smtp.<email domain>` with no host. TLS on 465.
+pub fn smtp_defaults(email: &str, host: &str) -> (String, u16, Security) {
+    let host = host.trim().to_ascii_lowercase();
+    let domain = email.trim().rsplit_once('@').map_or(String::new(), |(_, d)| d.to_ascii_lowercase());
+    let google = |d: &str| ["gmail.com", "googlemail.com"].iter().any(|g| d == *g || d.ends_with(&format!(".{g}")));
+    let guess = if google(&host) || google(&domain) {
+        GMAIL_SMTP.to_string()
+    } else if let Some(rest) = ["imap.", "pop3.", "pop."].iter().find_map(|p| host.strip_prefix(p)) {
+        format!("smtp.{rest}")
+    } else if !host.is_empty() {
+        host
+    } else if !domain.is_empty() {
+        format!("smtp.{domain}")
+    } else {
+        String::new()
+    };
+    (guess, Security::Tls.default_port(), Security::Tls)
+}
+
 /// An account's settings, as stored in the `accounts` table. The password lives in the
-/// Keychain under `service`; see [`save_password`].
+/// Keychain under `service` (see [`save_password`]) and is used for sending too.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Account {
     /// Row id; 0 before the account is saved.
@@ -204,6 +263,10 @@ pub struct Account {
     pub folder: PathBuf,
     /// Keychain service name for the password.
     pub service: String,
+    /// Outgoing server; it logs in with `username` and the same password.
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_security: Security,
 }
 
 impl Account {
@@ -249,7 +312,20 @@ pub enum Event {
 
 type Tls = BufReader<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>;
 
-fn connect(host: &str, port: u16) -> Result<Tls, String> {
+fn tcp_connect(host: &str, port: u16) -> Result<TcpStream, String> {
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Cannot resolve {host}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("Cannot resolve {host}"))?;
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| format!("Cannot connect to {host}:{port}: {e}"))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(60))).ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(60))).ok();
+    Ok(tcp)
+}
+
+/// Starts TLS for `host` over `sock` (the handshake runs on first use).
+fn tls_wrap<S: Read + Write>(host: &str, sock: S) -> Result<rustls::StreamOwned<rustls::ClientConnection, S>, String> {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
@@ -259,15 +335,11 @@ fn connect(host: &str, port: u16) -> Result<Tls, String> {
         .with_no_client_auth();
     let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| format!("Invalid host: {host}"))?;
     let conn = rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
-    let addr = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("Cannot resolve {host}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("Cannot resolve {host}"))?;
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| format!("Cannot connect to {host}:{port}: {e}"))?;
-    tcp.set_read_timeout(Some(Duration::from_secs(60))).ok();
-    tcp.set_write_timeout(Some(Duration::from_secs(60))).ok();
-    Ok(BufReader::new(rustls::StreamOwned::new(conn, tcp)))
+    Ok(rustls::StreamOwned::new(conn, sock))
+}
+
+fn connect(host: &str, port: u16) -> Result<Tls, String> {
+    Ok(BufReader::new(tls_wrap(host, tcp_connect(host, port)?)?))
 }
 
 /// Longest server line accepted, line ending included (1 MB).
@@ -293,7 +365,7 @@ pub fn read_line_max<R: BufRead + ?Sized>(s: &mut R, max: usize) -> Result<Vec<u
     }
 }
 
-fn send(s: &mut Tls, cmd: &str) -> Result<(), String> {
+fn send<S: Write>(s: &mut BufReader<S>, cmd: &str) -> Result<(), String> {
     let w = s.get_mut();
     w.write_all(cmd.as_bytes()).and_then(|_| w.write_all(b"\r\n")).and_then(|_| w.flush()).map_err(|e| format!("Write failed: {e}"))
 }
@@ -458,26 +530,369 @@ fn imap(s: &mut Tls, acct: &Account, password: &str, skip: &dyn Fn(&str) -> bool
     let mut tag = 0;
     imap_cmd(s, &mut tag, &format!("LOGIN {} {}", imap_quote(&acct.username), imap_quote(password))).map_err(|e| format!("Login failed: {e}"))?;
     imap_cmd(s, &mut tag, "SELECT INBOX")?;
-    let search = imap_cmd_max(s, &mut tag, "UID SEARCH ALL", MAX_SEARCH_LINE)?;
-    let uids: Vec<u32> = search
-        .lines
-        .iter()
-        .filter_map(|l| l.strip_prefix("* SEARCH"))
-        .flat_map(|l| l.split_whitespace().filter_map(|n| n.parse().ok()))
-        .collect();
+    let uids = imap_uids(s, &mut tag)?;
     on(Event::Total(uids.len()));
+    imap_download(s, &mut tag, acct, &uids, "", skip, on)?;
+    // Then the Sent mailbox, read-only, its uids prefixed `sent-` (IMAP uids are per mailbox).
+    // A server without one (or that refuses LIST or EXAMINE) is skipped.
+    if let Ok(list) = imap_cmd(s, &mut tag, "LIST \"\" \"*\"")
+        && let Some(sent) = find_sent_mailbox(&list.lines)
+        && imap_cmd(s, &mut tag, &format!("EXAMINE {}", imap_quote(&sent))).is_ok()
+    {
+        let uids = imap_uids(s, &mut tag)?;
+        imap_download(s, &mut tag, acct, &uids, "sent-", skip, on)?;
+    }
+    imap_cmd(s, &mut tag, "LOGOUT").ok();
+    Ok(())
+}
+
+/// `UID SEARCH ALL` in the selected mailbox.
+fn imap_uids(s: &mut Tls, tag: &mut u32) -> Result<Vec<u32>, String> {
+    let search = imap_cmd_max(s, tag, "UID SEARCH ALL", MAX_SEARCH_LINE)?;
+    Ok(search.lines.iter().filter_map(|l| l.strip_prefix("* SEARCH")).flat_map(|l| l.split_whitespace().filter_map(|n| n.parse().ok())).collect())
+}
+
+/// Downloads the selected mailbox's `uids` not skipped, saved as `<prefix><uid>`.
+fn imap_download(s: &mut Tls, tag: &mut u32, acct: &Account, uids: &[u32], prefix: &str, skip: &dyn Fn(&str) -> bool, on: &mut dyn FnMut(Event)) -> Result<(), String> {
     for uid in uids {
-        let id = uid.to_string();
+        let id = format!("{prefix}{uid}");
         if skip(&id) {
             continue;
         }
-        let resp = imap_cmd(s, &mut tag, &format!("UID FETCH {uid} BODY.PEEK[]"))?;
+        let resp = imap_cmd(s, tag, &format!("UID FETCH {uid} BODY.PEEK[]"))?;
         let Some(raw) = resp.literals.into_iter().max_by_key(Vec::len) else { continue };
         let path = save_eml(&acct.folder, &id, &raw).map_err(|e| format!("Save failed: {e}"))?;
         on(Event::Saved { uid: id, path, raw });
     }
-    imap_cmd(s, &mut tag, "LOGOUT").ok();
     Ok(())
+}
+
+/// One IMAP string at the start of `s`: quoted (with `\` escapes) or an atom (up to a space).
+/// Returns it and the rest after any spaces.
+fn imap_string(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_start();
+    if let Some(body) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = body.char_indices();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' => out.push(chars.next()?.1),
+                '"' => return Some((out, body[i + 1..].trim_start())),
+                c => out.push(c),
+            }
+        }
+        return None;
+    }
+    let end = s.find(' ').unwrap_or(s.len());
+    (end > 0).then(|| (s[..end].to_string(), s[end..].trim_start()))
+}
+
+/// The flags and name of a `* LIST (flags) delim name` line.
+fn parse_list_line(line: &str) -> Option<(Vec<String>, String)> {
+    let line = line.trim_end();
+    let rest = line.get(..7).filter(|p| p.eq_ignore_ascii_case("* LIST ")).map(|_| &line[7..])?;
+    let (flags, rest) = rest.strip_prefix('(')?.split_once(')')?;
+    let (_delim, rest) = imap_string(rest)?;
+    let (name, _) = imap_string(rest)?;
+    Some((flags.split_whitespace().map(str::to_ascii_lowercase).collect(), name))
+}
+
+/// Names tried, in order, when no mailbox carries the `\Sent` flag.
+pub const SENT_NAMES: [&str; 4] = ["[Gmail]/Sent Mail", "Sent", "Sent Items", "Sent Messages"];
+
+/// The Sent mailbox in a `LIST` response: the first selectable one flagged `\Sent`
+/// (RFC 6154), else the first of [`SENT_NAMES`] present (names compared ignoring case).
+pub fn find_sent_mailbox(lines: &[String]) -> Option<String> {
+    let boxes: Vec<(Vec<String>, String)> =
+        lines.iter().filter_map(|l| parse_list_line(l)).filter(|(f, _)| !f.iter().any(|f| f == "\\noselect" || f == "\\nonexistent")).collect();
+    if let Some((_, name)) = boxes.iter().find(|(f, _)| f.iter().any(|f| f == "\\sent")) {
+        return Some(name.clone());
+    }
+    SENT_NAMES.iter().find_map(|want| boxes.iter().find(|(_, n)| n.eq_ignore_ascii_case(want)).map(|(_, n)| n.clone()))
+}
+
+// ---------- Sending (SMTP) ----------
+
+/// Standard base64 with padding.
+// ponytail: a dozen lines here instead of a crate; only encoding is needed (body, AUTH, RFC 2047).
+pub fn base64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() { A[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// A random hex token (128 bits from the standard library's per-process random hash keys,
+/// the time and a counter), for Message-IDs and Sent copy names.
+pub fn random_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let half = |salt: u64| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(nanos);
+        h.write_u64(n);
+        h.write_u64(salt);
+        h.write_u32(std::process::id());
+        h.finish()
+    };
+    format!("{:016x}{:016x}", half(1), half(2))
+}
+
+/// Checks one bare email address: `local@domain` with a single `@`, and no spaces, controls
+/// or characters that would break a header or an SMTP command.
+pub fn check_address(addr: &str) -> Result<(), String> {
+    let bad = |c: char| c.is_whitespace() || c.is_control() || "<>,;:\"()[]\\".contains(c);
+    match addr.rsplit_once('@') {
+        Some((local, domain)) if !local.is_empty() && !domain.is_empty() && !addr.contains(bad) && !local.contains('@') && !domain.starts_with('.') && !domain.ends_with('.') => {
+            Ok(())
+        }
+        _ => Err(format!("Not a valid email address: {addr}")),
+    }
+}
+
+/// Parses a comma- (or semicolon-) separated address list; each entry is `a@b` or
+/// `Name <a@b>` (only the address is kept). Empty entries are skipped.
+pub fn parse_addresses(list: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for part in list.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
+        let addr = match (part.rfind('<'), part.strip_suffix('>')) {
+            (Some(i), Some(inner)) => inner[i + 1..].trim(),
+            _ => part,
+        };
+        check_address(addr)?;
+        out.push(addr.to_string());
+    }
+    Ok(out)
+}
+
+/// RFC 2047 B-encoded words for non-ASCII `text` (each under 76 characters, folded onto
+/// continuation lines); printable ASCII is returned as is.
+pub fn encode_header(text: &str) -> String {
+    if text.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return text.to_string();
+    }
+    // 45 bytes of UTF-8 become 60 base64 characters: 72 with the `=?UTF-8?B?…?=` wrapper.
+    let mut words = Vec::new();
+    let mut chunk = String::new();
+    for c in text.chars() {
+        if chunk.len() + c.len_utf8() > 45 {
+            words.push(format!("=?UTF-8?B?{}?=", base64(chunk.as_bytes())));
+            chunk.clear();
+        }
+        chunk.push(c);
+    }
+    if !chunk.is_empty() {
+        words.push(format!("=?UTF-8?B?{}?=", base64(chunk.as_bytes())));
+    }
+    words.join("\r\n ")
+}
+
+/// `Name <addr>`: the name encoded when non-ASCII, quoted when it holds specials.
+fn mailbox(name: &str, addr: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        addr.to_string()
+    } else if !name.is_ascii() {
+        format!("{} <{addr}>", encode_header(name))
+    } else if name.contains(|c: char| "()<>[]:;@\\,.\"".contains(c)) {
+        format!("\"{}\" <{addr}>", name.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        format!("{name} <{addr}>")
+    }
+}
+
+/// A new plain-text message from `from` to `to` and `cc`: its Message-ID and RFC 5322 bytes
+/// (CRLF line endings; UTF-8 body in base64, wrapped at 76). Refuses CR, LF or NUL in any
+/// header value, invalid addresses, and no recipients.
+pub fn build_message(from_name: &str, from: &str, to: &[String], cc: &[String], subject: &str, body: &str, ts: i64) -> Result<(String, Vec<u8>), String> {
+    for (what, v) in [("Name", from_name), ("Subject", subject)] {
+        if v.contains(['\r', '\n', '\0']) {
+            return Err(format!("{what} must not contain line breaks or NUL characters."));
+        }
+    }
+    check_address(from)?;
+    if to.is_empty() {
+        return Err("Add at least one recipient.".into());
+    }
+    for a in to.iter().chain(cc) {
+        check_address(a)?;
+    }
+    let domain = from.rsplit_once('@').map_or("localhost", |(_, d)| d);
+    let message_id = format!("<{}@{domain}>", random_token());
+    let mut h = String::new();
+    h += &format!("Message-ID: {message_id}\r\n");
+    h += &format!("Date: {}\r\n", mail_parser::DateTime::from_timestamp(ts).to_rfc822());
+    h += &format!("From: {}\r\n", mailbox(from_name, from));
+    h += &format!("To: {}\r\n", to.join(",\r\n "));
+    if !cc.is_empty() {
+        h += &format!("Cc: {}\r\n", cc.join(",\r\n "));
+    }
+    h += &format!("Subject: {}\r\n", encode_header(subject));
+    h += "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+    let body = body.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
+    let b64 = base64(body.as_bytes());
+    for line in b64.as_bytes().chunks(76) {
+        h.push_str(std::str::from_utf8(line).unwrap_or_default());
+        h.push_str("\r\n");
+    }
+    Ok((message_id, h.into_bytes()))
+}
+
+/// The DATA payload: CRLF line endings, a `.` doubled at the start of a line, and the
+/// terminating `.` line.
+pub fn dot_stuff(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 8);
+    if !raw.is_empty() {
+        let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+        for line in raw.split(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.starts_with(b".") {
+                out.push(b'.');
+            }
+            out.extend_from_slice(line);
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+    out.extend_from_slice(b".\r\n");
+    out
+}
+
+/// One SMTP reply: its code and text (continuation lines joined by `\n`), within the
+/// [`MAX_LINE`] and [`MAX_RESPONSE`] caps.
+pub fn smtp_reply(s: &mut impl BufRead) -> Result<(u16, String), String> {
+    let mut text = String::new();
+    let mut total = 0usize;
+    loop {
+        let line = read_line_max(s, MAX_LINE)?;
+        total += line.len();
+        if total > MAX_RESPONSE {
+            return Err(format!("{OVERSIZED} (a reply over {MAX_RESPONSE} bytes)"));
+        }
+        let line = String::from_utf8_lossy(&line);
+        let line = line.trim_end_matches(['\r', '\n']);
+        let code = line.get(..3).filter(|c| c.bytes().all(|b| b.is_ascii_digit())).and_then(|c| c.parse::<u16>().ok());
+        let Some(code) = code else { return Err(format!("Unexpected server reply: {line}")) };
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(line.get(4..).unwrap_or(""));
+        match line.as_bytes().get(3) {
+            Some(b'-') => {}
+            None | Some(b' ') => return Ok((code, text)),
+            Some(_) => return Err(format!("Unexpected server reply: {line}")),
+        }
+    }
+}
+
+/// Reads a reply and checks its class (2 for 2xx, 3 for 3xx). The error names `what` and
+/// quotes the server.
+fn smtp_expect(s: &mut impl BufRead, class: u16, what: &str) -> Result<String, String> {
+    let (code, text) = smtp_reply(s)?;
+    if code / 100 == class { Ok(text) } else { Err(format!("{what}: {code} {}", text.replace('\n', " "))) }
+}
+
+fn smtp_cmd<S: Read + Write>(s: &mut BufReader<S>, cmd: &str, class: u16, what: &str) -> Result<String, String> {
+    send(s, cmd)?;
+    smtp_expect(s, class, what)
+}
+
+/// Reads the server greeting.
+pub fn smtp_greeting<S: Read + Write>(s: &mut BufReader<S>) -> Result<(), String> {
+    smtp_expect(s, 2, "Server greeting").map(|_| ())
+}
+
+/// EHLO; returns the extensions the server lists, upper-cased (`STARTTLS`, `AUTH PLAIN LOGIN`, …).
+pub fn smtp_ehlo<S: Read + Write>(s: &mut BufReader<S>) -> Result<Vec<String>, String> {
+    let text = smtp_cmd(s, "EHLO localhost", 2, "EHLO")?;
+    Ok(text.lines().skip(1).map(|l| l.trim().to_ascii_uppercase()).collect())
+}
+
+/// Asks to start TLS. After `Ok` the caller wraps the connection and sends EHLO again.
+/// Refuses a server that does not offer it, and bytes sent ahead of the handshake (which
+/// would otherwise be read as if they came over TLS).
+pub fn smtp_starttls<S: Read + Write>(s: &mut BufReader<S>, caps: &[String]) -> Result<(), String> {
+    if !caps.iter().any(|c| c == "STARTTLS") {
+        return Err("The server does not offer STARTTLS. Try SSL/TLS on port 465.".into());
+    }
+    smtp_cmd(s, "STARTTLS", 2, "STARTTLS")?;
+    if !s.buffer().is_empty() {
+        return Err("STARTTLS: the server sent data before TLS started".into());
+    }
+    Ok(())
+}
+
+/// Logs in (AUTH PLAIN, or LOGIN when that is all the server offers), then sends `raw` from
+/// `from` to every recipient, and QUITs.
+pub fn smtp_deliver<S: Read + Write>(s: &mut BufReader<S>, caps: &[String], username: &str, password: &str, from: &str, rcpts: &[String], raw: &[u8]) -> Result<(), String> {
+    check_credentials(username, password)?;
+    check_address(from)?;
+    for r in rcpts {
+        check_address(r)?;
+    }
+    let mechs: Vec<&str> = caps
+        .iter()
+        .filter_map(|c| c.strip_prefix("AUTH ").or_else(|| c.strip_prefix("AUTH=")))
+        .flat_map(str::split_whitespace)
+        .collect();
+    let login = |s: &mut BufReader<S>| -> Result<(), String> {
+        if mechs.is_empty() || mechs.contains(&"PLAIN") {
+            smtp_cmd(s, &format!("AUTH PLAIN {}", base64(format!("\0{username}\0{password}").as_bytes())), 2, "AUTH")?;
+        } else if mechs.contains(&"LOGIN") {
+            smtp_cmd(s, "AUTH LOGIN", 3, "AUTH")?;
+            smtp_cmd(s, &base64(username.as_bytes()), 3, "AUTH")?;
+            smtp_cmd(s, &base64(password.as_bytes()), 2, "AUTH")?;
+        } else {
+            return Err(format!("The server offers no supported sign-in method ({})", mechs.join(" ")));
+        }
+        Ok(())
+    };
+    login(s).map_err(|e| format!("Login failed: {e}"))?;
+    smtp_cmd(s, &format!("MAIL FROM:<{from}>"), 2, "MAIL FROM")?;
+    for r in rcpts {
+        smtp_cmd(s, &format!("RCPT TO:<{r}>"), 2, &format!("Recipient {r} refused"))?;
+    }
+    smtp_cmd(s, "DATA", 3, "DATA")?;
+    let w = s.get_mut();
+    w.write_all(&dot_stuff(raw)).and_then(|_| w.flush()).map_err(|e| format!("Write failed: {e}"))?;
+    smtp_expect(s, 2, "Message refused")?;
+    let _ = smtp_cmd(s, "QUIT", 2, "QUIT");
+    Ok(())
+}
+
+/// Sends `raw` to `rcpts` through the account's outgoing server, logging in with its
+/// username and `password`. Blocks.
+pub fn send_mail(acct: &Account, password: &str, rcpts: &[String], raw: &[u8]) -> Result<(), String> {
+    check_credentials(&acct.username, password)?;
+    check_address(&acct.email)?;
+    if acct.smtp_host.trim().is_empty() {
+        return Err("No outgoing server is set for this account (Settings › Accounts).".into());
+    }
+    let host = acct.smtp_host.trim();
+    let tcp = tcp_connect(host, acct.smtp_port)?;
+    match acct.smtp_security {
+        Security::Tls => {
+            let mut s = BufReader::new(tls_wrap(host, tcp)?);
+            smtp_greeting(&mut s)?;
+            let caps = smtp_ehlo(&mut s)?;
+            smtp_deliver(&mut s, &caps, &acct.username, password, &acct.email, rcpts, raw)
+        }
+        Security::StartTls => {
+            let mut s = BufReader::new(tcp);
+            smtp_greeting(&mut s)?;
+            let caps = smtp_ehlo(&mut s)?;
+            smtp_starttls(&mut s, &caps)?;
+            let mut s = BufReader::new(tls_wrap(host, s.into_inner())?);
+            let caps = smtp_ehlo(&mut s)?;
+            smtp_deliver(&mut s, &caps, &acct.username, password, &acct.email, rcpts, raw)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -606,6 +1021,9 @@ mod tests {
             username: "me".into(),
             folder: std::env::temp_dir(),
             service: String::new(),
+            smtp_host: "example.invalid".into(),
+            smtp_port: 465,
+            smtp_security: Security::Tls,
         };
         let err = fetch(&acct, "pw\r\na2 LOGOUT", &|_| false, &mut |_| {}).unwrap_err();
         assert!(err.contains("Password"), "{err}");
