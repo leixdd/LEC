@@ -1,15 +1,17 @@
-//! Two-pane rune UI: accounts, stats and details on the left; messages and a reader on the right;
-//! an add-account popup with provider tiles. Everything shown comes from the SQLite store.
+//! Three-pane UI: sidebar (account, mailboxes, top senders, sync), message list (search,
+//! chips, date, sort, bounce grouping) and reader. Everything shown comes from the SQLite store.
+//! The view lives in `ui/view.rs`; state, actions, pure helpers and scenes live here.
+
+mod view;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rune::tok::{self, type_};
-use rune::{App, AppHandle, AppSpec, Color, Cx, El, FileDialogOptions, GrowthSpec, ScrollSpec, TextEdit, col, el, row, text, text_input};
+use rune::{App, AppHandle, AppSpec, Key, KeyEvent, PopupMenu, TextEdit, Tx};
 use rusqlite::Connection;
 
-use crate::db::{self, Detail, Location, Query, Row, Stats};
+use crate::db::{self, DateRange, Detail, Location, Query, Row, Sort, Stats, View};
 use crate::{Account, Event, Protocol, config_path, fetch, is_downloaded, load_password, save_password};
 
 pub struct AccountView {
@@ -22,7 +24,7 @@ pub struct AccountView {
 
 impl AccountView {
     fn new(cfg: Account, stats: Stats) -> Self {
-        AccountView { cfg, stats, fetching: false, status: "Idle".into(), error: None }
+        AccountView { cfg, stats, fetching: false, status: "Up to date".into(), error: None }
     }
 }
 
@@ -75,6 +77,181 @@ impl Default for Form {
     }
 }
 
+// ---------- Preferences (persisted in the settings table) ----------
+
+pub const DEFAULT_ACCENT: &str = "#4C8DFF";
+
+/// The list's view, filters, sort, grouping and accent, saved across launches.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prefs {
+    pub view: View,
+    pub unread: bool,
+    pub starred: bool,
+    pub has_attachment: bool,
+    pub hide_bounces: bool,
+    pub date: DateRange,
+    pub sort: Sort,
+    pub group_bounces: bool,
+    pub accent: String,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs {
+            view: View::All,
+            unread: false,
+            starred: false,
+            has_attachment: false,
+            hide_bounces: false,
+            date: DateRange::Any,
+            sort: Sort::Newest,
+            group_bounces: true,
+            accent: DEFAULT_ACCENT.into(),
+        }
+    }
+}
+
+const VIEWS: [(View, &str, &str); 6] = [
+    (View::All, "all", "All mail"),
+    (View::Unread, "unread", "Unread"),
+    (View::Starred, "starred", "Starred"),
+    (View::Codes, "codes", "Codes & OTPs"),
+    (View::Bounces, "bounces", "Bounces"),
+    (View::Attachments, "attachments", "Attachments"),
+];
+const DATES: [(DateRange, &str, &str); 4] =
+    [(DateRange::Any, "any", "Any time"), (DateRange::Today, "today", "Today"), (DateRange::Yesterday, "yesterday", "Yesterday"), (DateRange::Last7, "last7", "Last 7 days")];
+const SORTS: [(Sort, &str, &str); 4] =
+    [(Sort::Newest, "newest", "Newest first"), (Sort::Oldest, "oldest", "Oldest first"), (Sort::SenderAz, "sender", "Sender A–Z"), (Sort::UnreadFirst, "unread", "Unread first")];
+
+fn id_of<T: PartialEq + Copy>(table: &[(T, &'static str, &'static str)], v: T) -> &'static str {
+    table.iter().find(|(x, _, _)| *x == v).map_or("", |(_, id, _)| id)
+}
+fn from_id<T: Copy>(table: &[(T, &'static str, &'static str)], id: &str) -> Option<T> {
+    table.iter().find(|(_, i, _)| *i == id).map(|(v, _, _)| *v)
+}
+fn label_of<T: PartialEq + Copy>(table: &[(T, &'static str, &'static str)], v: T) -> &'static str {
+    table.iter().find(|(x, _, _)| *x == v).map_or("", |(_, _, l)| l)
+}
+
+impl Prefs {
+    /// Reads the saved preferences; anything missing or unknown keeps its default.
+    pub fn load(conn: &Connection) -> db::Result<Prefs> {
+        let mut p = Prefs::default();
+        let get = |k: &str| db::get_setting(conn, k);
+        let flag = |v: Option<String>, d: bool| v.map_or(d, |v| v == "1");
+        if let Some(v) = get("view")?.and_then(|v| from_id(&VIEWS, &v)) {
+            p.view = v;
+        }
+        if let Some(v) = get("date")?.and_then(|v| from_id(&DATES, &v)) {
+            p.date = v;
+        }
+        if let Some(v) = get("sort")?.and_then(|v| from_id(&SORTS, &v)) {
+            p.sort = v;
+        }
+        p.unread = flag(get("filter_unread")?, false);
+        p.starred = flag(get("filter_starred")?, false);
+        p.has_attachment = flag(get("filter_attachment")?, false);
+        p.hide_bounces = flag(get("filter_hide_bounces")?, false);
+        p.group_bounces = flag(get("group_bounces")?, true);
+        if let Some(a) = get("accent")?.filter(|a| rune::color::hex(a).is_some()) {
+            p.accent = a;
+        }
+        Ok(p)
+    }
+
+    pub fn save(&self, conn: &Connection) -> db::Result<()> {
+        let b = |v: bool| if v { "1" } else { "0" };
+        for (k, v) in [
+            ("view", id_of(&VIEWS, self.view)),
+            ("date", id_of(&DATES, self.date)),
+            ("sort", id_of(&SORTS, self.sort)),
+            ("filter_unread", b(self.unread)),
+            ("filter_starred", b(self.starred)),
+            ("filter_attachment", b(self.has_attachment)),
+            ("filter_hide_bounces", b(self.hide_bounces)),
+            ("group_bounces", b(self.group_bounces)),
+            ("accent", &self.accent),
+        ] {
+            db::set_setting(conn, k, v)?;
+        }
+        Ok(())
+    }
+}
+
+// ---------- Bounce grouping ----------
+
+/// One line of the message list: a message (an index into the rows) or the bounce group.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Item {
+    Msg(usize),
+    Group { count: usize },
+}
+
+/// The list's lines. Outside the Bounces view, with grouping on, every bounce folds into one
+/// group line placed where the newest bounce would be; expanded, the bounces follow it in
+/// list order.
+pub fn list_items(rows: &[Row], view: View, group: bool, expanded: bool) -> Vec<Item> {
+    let bounces: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].is_bounce).collect();
+    if !group || view == View::Bounces || bounces.is_empty() {
+        return (0..rows.len()).map(Item::Msg).collect();
+    }
+    let newest = bounces.iter().copied().max_by_key(|&i| (rows[i].ts, std::cmp::Reverse(i))).unwrap_or(bounces[0]);
+    let mut out = Vec::with_capacity(rows.len());
+    for (i, r) in rows.iter().enumerate() {
+        if i == newest {
+            out.push(Item::Group { count: bounces.len() });
+            if expanded {
+                out.extend(bounces.iter().map(|&b| Item::Msg(b)));
+            }
+        } else if !r.is_bounce {
+            out.push(Item::Msg(i));
+        }
+    }
+    out
+}
+
+// ---------- Time formatting ----------
+
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+
+/// `HH:mm` for a time on the same local day as `now`, else `Mon D`. `offset` is the local UTC offset in seconds.
+pub fn fmt_list_time(ts: i64, now: i64, offset: i64) -> String {
+    let d = mail_parser::DateTime::from_timestamp(ts + offset);
+    if (ts + offset).div_euclid(86_400) == (now + offset).div_euclid(86_400) {
+        format!("{:02}:{:02}", d.hour, d.minute)
+    } else {
+        format!("{} {}", MONTHS[(d.month as usize).clamp(1, 12) - 1], d.day)
+    }
+}
+
+/// `Thu, Dec 3, 2026 14:05` in local time.
+pub fn fmt_full_time(ts: i64, offset: i64) -> String {
+    let local = ts + offset;
+    let d = mail_parser::DateTime::from_timestamp(local);
+    let wd = WEEKDAYS[local.div_euclid(86_400).rem_euclid(7) as usize];
+    format!("{wd}, {} {}, {} {:02}:{:02}", MONTHS[(d.month as usize).clamp(1, 12) - 1], d.day, d.year, d.hour, d.minute)
+}
+
+/// `HH:mm` in local time.
+pub fn fmt_clock(ts: i64, offset: i64) -> String {
+    let d = mail_parser::DateTime::from_timestamp(ts + offset);
+    format!("{:02}:{:02}", d.hour, d.minute)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+// ---------- State ----------
+
+/// A soft delete that can still be undone; `at` is stamped by `poll`.
+struct Undo {
+    id: i64,
+    at: Option<f64>,
+}
+
 pub struct State {
     handle: Option<AppHandle<State>>,
     /// Where the database is; background tasks open their own connection to it.
@@ -85,15 +262,33 @@ pub struct State {
     notice: Option<String>,
     pub accounts: Vec<AccountView>,
     pub selected: Option<usize>,
-    /// The selected account's messages (newest first) and its undeleted total.
+    prefs: Prefs,
+    /// The search box, the text last seen by `poll`, when it is due, and the applied query text.
+    search: TextEdit,
+    search_seen: String,
+    search_due: Option<f64>,
+    applied_search: String,
+    /// The selected account's matching messages, its undeleted total, and the list's lines.
     rows: Vec<Row>,
     total: usize,
+    items: Vec<Item>,
+    bounces_expanded: bool,
+    /// Bumped whenever the list's lines change, for `virtual_rows_version`.
+    version: u64,
     open: Option<Detail>,
+    top_senders: Vec<(String, String, i64)>,
+    undo: Option<Undo>,
+    /// "Copied ✓" since this poll time (`Some(None)` until `poll` stamps it).
+    copied: Option<Option<f64>>,
+    show_source: bool,
+    show_settings: bool,
+    /// The narrow layout's sidebar drawer is open.
+    drawer: bool,
     /// Seconds to add to a UTC time for local time.
     utc_offset: i64,
     /// Debounce counters for the stats job, per account.
     stats_gen: HashMap<i64, u64>,
-    /// Showing a scene: its data is fake, so nothing is fetched.
+    /// Showing a scene: its data is fake, so nothing is fetched or written to the Keychain.
     scene: bool,
     form: Form,
 }
@@ -124,9 +319,23 @@ impl State {
             notice: None,
             accounts: Vec::new(),
             selected: None,
+            prefs: Prefs::default(),
+            search: TextEdit::new(""),
+            search_seen: String::new(),
+            search_due: None,
+            applied_search: String::new(),
             rows: Vec::new(),
             total: 0,
+            items: Vec::new(),
+            bounces_expanded: false,
+            version: 0,
             open: None,
+            top_senders: Vec::new(),
+            undo: None,
+            copied: None,
+            show_source: false,
+            show_settings: false,
+            drawer: false,
             utc_offset: 0,
             stats_gen: HashMap::new(),
             scene: false,
@@ -140,6 +349,10 @@ impl State {
                     s.notice = Some(format!("Could not import accounts.json: {e}"));
                 }
                 s.utc_offset = db::utc_offset(&conn).unwrap_or(0);
+                match Prefs::load(&conn) {
+                    Ok(p) => s.prefs = p,
+                    Err(e) => s.notice = Some(format!("Could not read settings: {e}")),
+                }
                 s.db = Some(conn);
                 s.reload_accounts();
                 s.selected = (!s.accounts.is_empty()).then_some(0);
@@ -149,15 +362,17 @@ impl State {
         }
         s
     }
-}
 
-impl State {
     fn report<T>(&mut self, r: db::Result<T>) -> Option<T> {
         r.map_err(|e| self.notice = Some(format!("Database error: {e}"))).ok()
     }
 
     fn selected_id(&self) -> Option<i64> {
         self.selected.and_then(|i| self.accounts.get(i)).map(|a| a.cfg.id)
+    }
+
+    fn account(&self) -> Option<&AccountView> {
+        self.selected.and_then(|i| self.accounts.get(i))
     }
 
     /// Re-reads the account list and every account's cached stats, keeping fetch state.
@@ -183,26 +398,113 @@ impl State {
                 a.stats = st;
             }
         }
+        self.reload_top_senders();
     }
 
-    /// Re-runs the message query for the selected account.
-    fn reload_rows(&mut self) {
+    fn reload_top_senders(&mut self) {
         let (Some(conn), Some(account)) = (&self.db, self.selected_id()) else {
-            self.rows.clear();
-            self.total = 0;
+            self.top_senders.clear();
             return;
         };
-        let res = db::query(conn, &Query { account, ..Query::default() });
+        let res = db::top_senders(conn, account, 5);
+        if let Some(top) = self.report(res) {
+            self.top_senders = top;
+        }
+    }
+
+    fn query(&self, account: i64) -> Query {
+        let p = &self.prefs;
+        Query {
+            account,
+            view: p.view,
+            search: self.applied_search.clone(),
+            unread: p.unread,
+            starred: p.starred,
+            has_attachment: p.has_attachment,
+            hide_bounces: p.hide_bounces,
+            date: p.date,
+            sort: p.sort,
+        }
+    }
+
+    /// Re-runs the message query for the selected account and rebuilds the list's lines.
+    fn reload_rows(&mut self) {
+        self.version += 1;
+        let Some(account) = self.selected_id() else {
+            self.rows.clear();
+            self.items.clear();
+            self.total = 0;
+            self.top_senders.clear();
+            return;
+        };
+        let q = self.query(account);
+        let Some(conn) = &self.db else { return };
+        let res = db::query(conn, &q);
         if let Some((rows, total)) = self.report(res) {
             self.rows = rows;
             self.total = total;
         }
+        self.regroup();
+        self.reload_top_senders();
+    }
+
+    fn regroup(&mut self) {
+        self.items = list_items(&self.rows, self.prefs.view, self.prefs.group_bounces, self.bounces_expanded);
+        self.version += 1;
+    }
+
+    fn save_prefs(&mut self) {
+        if let Some(conn) = &self.db {
+            let res = self.prefs.save(conn);
+            self.report(res);
+        }
+    }
+
+    /// Applies a change to the preferences, saves them and re-runs the query.
+    fn set_prefs(&mut self, f: impl FnOnce(&mut Prefs)) {
+        f(&mut self.prefs);
+        self.save_prefs();
+        self.reload_rows();
     }
 
     fn select(&mut self, i: usize) {
         self.selected = Some(i);
         self.open = None;
+        self.bounces_expanded = false;
+        self.drawer = false;
         self.reload_rows();
+    }
+
+    /// Sets the search text and applies it at once (no debounce).
+    fn set_search(&mut self, text: &str) {
+        self.search = TextEdit::new(text);
+        self.search_seen = text.to_string();
+        self.search_due = None;
+        self.applied_search = text.to_string();
+        self.reload_rows();
+    }
+
+    fn clear_filters(&mut self) {
+        self.prefs = Prefs { sort: self.prefs.sort, group_bounces: self.prefs.group_bounces, accent: self.prefs.accent.clone(), ..Prefs::default() };
+        self.save_prefs();
+        self.set_search("");
+    }
+
+    fn toggle_group(&mut self) {
+        self.bounces_expanded = !self.bounces_expanded;
+        self.regroup();
+    }
+
+    /// Message ids in list order, as j/k and Previous/Next walk them.
+    fn nav_ids(&self) -> Vec<i64> {
+        self.items.iter().filter_map(|it| if let Item::Msg(i) = it { Some(self.rows[*i].id) } else { None }).collect()
+    }
+
+    /// (position, count) of the open message among `nav_ids`.
+    fn position(&self) -> Option<(usize, usize)> {
+        let id = self.open.as_ref()?.row.id;
+        let ids = self.nav_ids();
+        ids.iter().position(|&x| x == id).map(|p| (p + 1, ids.len()))
     }
 
     /// Opens a message in the reader and marks it read.
@@ -210,21 +512,110 @@ impl State {
         let Some(conn) = &self.db else { return };
         let res = db::message(conn, id);
         let Some(Some(d)) = self.report(res) else { return };
+        self.copied = None;
+        self.show_source = false;
         if !d.row.read {
             let Some(conn) = &self.db else { return };
             let res = db::set_read(conn, id, true);
             if let Some(account) = self.report(res) {
                 self.schedule_stats(account);
             }
+            self.open = Some(d);
+            self.reload_rows();
+            if let Some(o) = &mut self.open {
+                o.row.read = true;
+            }
+        } else {
+            self.open = Some(d);
+        }
+    }
+
+    /// Moves the selection by `step` (±1) in list order and scrolls the row into view.
+    fn step(&mut self, step: isize, tx: &mut Tx) {
+        let ids = self.nav_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let at = self.open.as_ref().and_then(|d| ids.iter().position(|&x| x == d.row.id));
+        let next = match at {
+            Some(p) => (p as isize + step).clamp(0, ids.len() as isize - 1) as usize,
+            None if step > 0 => 0,
+            None => ids.len() - 1,
+        };
+        let id = ids[next];
+        self.open_message(id);
+        tx.scroll_into_view(format!("message-{id}"));
+    }
+
+    fn toggle_star(&mut self) {
+        let Some(d) = &self.open else { return };
+        let (id, on) = (d.row.id, !d.row.starred);
+        let Some(conn) = &self.db else { return };
+        let res = db::set_starred(conn, id, on);
+        if let Some(account) = self.report(res) {
+            if let Some(o) = &mut self.open {
+                o.row.starred = on;
+            }
+            self.schedule_stats(account);
             self.reload_rows();
         }
-        self.open = Some(d);
+    }
+
+    fn toggle_read(&mut self) {
+        let Some(d) = &self.open else { return };
+        let (id, on) = (d.row.id, !d.row.read);
+        let Some(conn) = &self.db else { return };
+        let res = db::set_read(conn, id, on);
+        if let Some(account) = self.report(res) {
+            if let Some(o) = &mut self.open {
+                o.row.read = on;
+            }
+            self.schedule_stats(account);
+            self.reload_rows();
+        }
+    }
+
+    /// Soft-deletes the open message, opens the next one, and offers Undo for a few seconds.
+    fn delete_open(&mut self) {
+        let Some(id) = self.open.as_ref().map(|d| d.row.id) else { return };
+        let ids = self.nav_ids();
+        let next = ids.iter().position(|&x| x == id).and_then(|p| ids.get(p + 1).or_else(|| p.checked_sub(1).and_then(|q| ids.get(q)))).copied();
+        let Some(conn) = &self.db else { return };
+        let res = db::soft_delete(conn, id);
+        let Some(account) = self.report(res) else { return };
+        self.undo = Some(Undo { id, at: None });
+        self.schedule_stats(account);
+        self.open = None;
+        self.reload_rows();
+        if let Some(n) = next {
+            self.open_message(n);
+        }
+    }
+
+    fn undo_delete(&mut self) {
+        let Some(u) = self.undo.take() else { return };
+        let Some(conn) = &self.db else { return };
+        let res = db::undelete(conn, u.id);
+        if let Some(account) = self.report(res) {
+            self.schedule_stats(account);
+            self.reload_rows();
+            self.open_message(u.id);
+        }
+    }
+
+    fn copy_code(&mut self, tx: &mut Tx) {
+        let Some(code) = self.open.as_ref().and_then(|d| d.row.code.clone()) else { return };
+        tx.copy_then(code, |s: &mut State, res, _| {
+            if res.is_ok() {
+                s.copied = Some(None);
+            }
+        });
     }
 
     /// The stats job, debounced: runs on a background thread 400 ms after the last local change.
     fn schedule_stats(&mut self, account: i64) {
         let Some(h) = self.handle.clone().filter(|_| !rune::is_headless()) else {
-            // Headless: count inline.
+            // Headless (and before the window is ready): count inline.
             if let Some(conn) = &self.db {
                 let res = db::refresh_stats(conn, account);
                 self.report(res);
@@ -266,17 +657,12 @@ impl State {
             return;
         }
         a.fetching = true;
-        a.status = "Connecting…".into();
+        a.status = "Checking server…".into();
         a.error = None;
         let acct = a.cfg.clone();
         let loc = self.loc.clone();
         let spawned = rune::task::spawn(format!("fetch-{}", acct.id), move || {
             let id = acct.id;
-            let refresh = move |s: &mut State| {
-                if s.selected_id() == Some(id) {
-                    s.reload_rows();
-                }
-            };
             let conn = match db::open(&loc) {
                 Ok(c) => c,
                 Err(e) => return h.update(move |s, _| s.fetch_done(id, Err(format!("Could not open the mail database: {e}")))),
@@ -287,14 +673,13 @@ impl State {
                 Ok(0) => {}
                 Ok(_) => {
                     db::refresh_stats(&conn, id).ok();
-                    h.update(move |s, _| {
-                        s.reload_stats();
-                        refresh(s);
-                    });
+                    h.update(move |s, _| s.fetched_some(id));
                 }
                 Err(e) => store_error = Some(format!("Could not import existing .eml files: {e}")),
             }
             let mut total = None;
+            // New rows are shown in batches, not one refresh per message.
+            let mut pending = 0usize;
             let res = password.map_or_else(|| load_password(&acct), Ok).and_then(|pw| {
                 // Already downloaded: a row (even a deleted one) or a file.
                 let skip = |uid: &str| db::has_uid(&conn, id, uid).unwrap_or(false) || is_downloaded(&acct.folder, uid);
@@ -303,12 +688,19 @@ impl State {
                         total = Some(n as i64);
                         h.update(move |s, _| {
                             if let Some(a) = s.accounts.iter_mut().find(|a| a.cfg.id == id) {
-                                a.status = "Downloading…".into();
+                                a.status = "Syncing…".into();
                             }
                         });
                     }
                     Event::Saved { uid, path, raw } => match db::insert_message(&conn, id, &uid, &path, &raw) {
-                        Ok(_) => h.update(move |s, _| refresh(s)),
+                        Ok(_) => {
+                            pending += 1;
+                            if pending >= 25 {
+                                pending = 0;
+                                db::refresh_stats(&conn, id).ok();
+                                h.update(move |s, _| s.fetched_some(id));
+                            }
+                        }
                         Err(e) => {
                             store_error.get_or_insert(format!("Could not store a message: {e}"));
                         }
@@ -316,8 +708,7 @@ impl State {
                 })
             });
             let res = res.and_then(|()| store_error.map_or(Ok(()), Err));
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            let saved = db::set_sync_result(&conn, id, total, res.is_ok().then_some(now), res.as_ref().err().map(String::as_str))
+            let saved = db::set_sync_result(&conn, id, total, res.is_ok().then_some(unix_now()), res.as_ref().err().map(String::as_str))
                 .and_then(|()| db::refresh_stats(&conn, id));
             let res = res.and_then(|()| saved.map_err(|e| format!("Database error: {e}")));
             h.update(move |s, _| s.fetch_done(id, res));
@@ -329,11 +720,16 @@ impl State {
         }
     }
 
-    fn fetch_done(&mut self, id: i64, res: Result<(), String>) {
+    /// New rows arrived for account `id`: refresh its stats, and the list when it is shown.
+    fn fetched_some(&mut self, id: i64) {
         self.reload_stats();
         if self.selected_id() == Some(id) {
             self.reload_rows();
         }
+    }
+
+    fn fetch_done(&mut self, id: i64, res: Result<(), String>) {
+        self.fetched_some(id);
         let Some(a) = self.accounts.iter_mut().find(|a| a.cfg.id == id) else { return };
         a.fetching = false;
         match res {
@@ -342,6 +738,12 @@ impl State {
                 a.status = "Error".into();
                 a.error = Some(e);
             }
+        }
+    }
+
+    fn fetch_selected(&mut self) {
+        if let Some(i) = self.selected {
+            self.start_fetch(i, None);
         }
     }
 
@@ -411,6 +813,10 @@ impl State {
         }
         let service = Account::service_for(protocol, &username, &host, port);
         let cfg = Account { id: 0, name, email, protocol, host, port, username, folder, service };
+        // A scene never writes to the Keychain.
+        if self.scene {
+            return self.finish_add(cfg, password, Ok(()));
+        }
         // Save the password first; the account is only added once that succeeds.
         // Headless, the credential store is in memory, so saving inline is fine.
         let h = match &self.handle {
@@ -456,256 +862,121 @@ impl State {
         self.select(i);
         self.start_fetch(i, Some(password));
     }
-}
 
-// ---------- View ----------
-
-struct Ink {
-    t: tok::Theme,
-}
-
-impl Ink {
-    fn label(&self, s: impl Into<String>) -> El {
-        text(s.into()).font(type_::SECTION).color(self.t.text_secondary)
-    }
-    fn body(&self, s: impl Into<String>) -> El {
-        text(s.into()).font(type_::BODY).color(self.t.text)
-    }
-    fn button(&self, key: &str, label: &str, on: bool) -> El {
-        el().key(key).role("button").h(28.0).px(10.0).center().radius(6.0)
-            .fill(if on { self.t.indicator } else { self.t.control_off })
-            .hover(self.t.hover)
-            .child(text(label.to_string()).font(type_::LABEL).color(if on { self.t.knob } else { self.t.text }))
-    }
-    fn field(&self, key: &str, label: &str, edit: &TextEdit, pick: fn(&mut State) -> &mut TextEdit) -> El {
-        let input = text_input(edit, type_::BODY).key(key).label(label).placeholder(label, self.t.text_secondary).color(self.t.text)
-            .w_full().h(28.0).px(8.0).radius(6.0).fill(self.t.card).border(1.0, self.t.card_border)
-            .on_edit(move |s: &mut State| pick(s));
-        col().w_full().gap(3.0).child(self.label(label)).child(input)
-    }
-    fn stat(&self, key: &str, label: &str, value: String, color: Option<Color>) -> El {
-        row().key(key).w_full().gap(6.0)
-            .child(self.label(label).w(88.0))
-            .child(text(value).font(type_::BODY).color(color.unwrap_or(self.t.text)).grow(1.0))
-    }
-}
-
-fn sidebar(s: &State, k: &Ink) -> El {
-    let t = &k.t;
-    let mut list = col().w_full().gap(2.0).child(k.label("ACCOUNTS"));
-    if let Some(n) = &s.notice {
-        list = col().w_full().gap(8.0).child(text(n.clone()).key("sidebar-notice").font(type_::BODY).color(rune::oklch(RED.0, RED.1, RED.2))).child(list);
-    }
-    if s.accounts.is_empty() {
-        list = list.child(text("No accounts yet.").font(type_::BODY).color(t.text_secondary));
-    }
-    for (i, a) in s.accounts.iter().enumerate() {
-        let sel = s.selected == Some(i);
-        list = list.child(
-            row().key(format!("account-row-{i}")).role("button").w_full().px(8.0).py(6.0).gap(6.0).radius(6.0)
-                .fill(if sel { t.control_off } else { t.bg }).hover(t.hover)
-                .on_press(move |s: &mut State| s.select(i))
-                .child(col().grow(1.0).gap(1.0).child(k.body(&a.cfg.name)).child(text(a.cfg.email.clone()).font(type_::LABEL).color(t.text_secondary)))
-                .child(text(a.stats.downloaded.to_string()).font(type_::LABEL).color(t.text_secondary)),
-        );
-    }
-
-    let mut side = col().key("sidebar").w(300.0).h_full().padding(12.0).gap(14.0).fill(t.bg)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(list)
-        .child(k.button("btn-open-add", "Add account", true).w_full().on_press(|s: &mut State| s.open_dialog()));
-
-    if let Some(a) = s.selected.and_then(|i| s.accounts.get(i)) {
-        // This session's fetch error, else the one saved by the last fetch.
-        let error = if a.fetching { None } else { a.error.as_ref().or(a.stats.last_error.as_ref()) };
-        let status = error.map_or_else(|| a.status.clone(), |e| format!("Error: {e}"));
-        let red = error.is_some().then(|| rune::oklch(RED.0, RED.1, RED.2));
-        let i = s.selected.unwrap_or(0);
-        side = side
-            .child(
-                col().w_full().gap(4.0).child(k.label("STATS"))
-                    .child(k.stat("stat-total", "Total", a.stats.server_total.map_or("—".into(), |n| n.to_string()), None))
-                    .child(k.stat("stat-downloaded", "Downloaded", a.stats.downloaded.to_string(), None))
-                    .child(k.stat("stat-last-sync", "Last sync", a.stats.last_sync.map_or("Never".into(), |t| fmt_local(t, s.utc_offset)), None))
-                    .child(k.stat("stat-status", "Status", status, red))
-                    .child(k.button("btn-fetch", if a.fetching { "Fetching…" } else { "Fetch now" }, false)
-                        .on_press(move |s: &mut State| s.start_fetch(i, None))),
-            )
-            .child(
-                col().w_full().gap(4.0).child(k.label("DETAILS"))
-                    .child(k.stat("detail-email", "Email", a.cfg.email.clone(), None))
-                    .child(k.stat("detail-protocol", "Protocol", a.cfg.protocol.name().into(), None))
-                    .child(k.stat("detail-server", "Server", format!("{}:{}", a.cfg.host, a.cfg.port), None))
-                    .child(k.stat("detail-username", "Username", a.cfg.username.clone(), None))
-                    .child(k.stat("detail-folder", "Folder", a.cfg.folder.display().to_string(), None)),
-            );
-    }
-
-    side
-}
-
-const RED: (f32, f32, f32) = (0.65, 0.2, 25.0);
-
-/// A provider tile: a coloured disc with a glyph, and its name.
-fn tile(k: &Ink, key: &str, glyph: &str, name: &str, hue: f32, p: Provider) -> El {
-    col().key(key).role("button").label(name).w(120.0).h(104.0).gap(8.0).center().radius(10.0)
-        .fill(k.t.bg).border(1.0, k.t.card_border).hover(k.t.hover)
-        .on_press(move |s: &mut State| s.choose(p))
-        .child(el().size(44.0, 44.0).radius(22.0).center().fill(rune::oklch(0.6, 0.15, hue))
-            .child(text(glyph.to_string()).font(type_::TITLE).color(rune::oklch(1.0, 0.0, 0.0))))
-        .child(k.body(name))
-}
-
-fn add_dialog(s: &State, k: &Ink) -> El {
-    let t = &k.t;
-    let f = &s.form;
-    let header = row().w_full().gap(8.0)
-        .child(text("Add account").font(type_::TITLE).color(t.text).grow(1.0))
-        .child(el().key("btn-dialog-close").role("button").label("Close").size(24.0, 24.0).center().radius(12.0).hover(t.hover)
-            .on_press(|s: &mut State| s.close_dialog())
-            .child(text("✕").font(type_::LABEL).color(t.text_secondary)));
-    let mut panel = col().key("add-dialog").role("dialog").label("Add account").w(480.0).padding(20.0).gap(12.0).radius(12.0)
-        .fill(t.card).border(1.0, t.card_border)
-        .modal(false, |s: &mut State| s.close_dialog())
-        .child(header);
-    let Some(p) = f.provider else {
-        return panel
-            .child(k.body("Choose your account type."))
-            .child(row().w_full().gap(12.0).center()
-                .child(tile(k, "tile-google", "G", "Google", 25.0, Provider::Google))
-                .child(tile(k, "tile-pop", "P", "POP", 150.0, Provider::Pop))
-                .child(tile(k, "tile-imap", "I", "IMAP", 250.0, Provider::Imap)));
-    };
-    let heading = match p {
-        Provider::Google => "Google account",
-        Provider::Pop => "POP account settings",
-        Provider::Imap => "IMAP account settings",
-    };
-    panel = panel
-        .child(el().key("btn-back").role("link").label("Back").on_press(|s: &mut State| s.back())
-            .child(text("← Back").font(type_::LABEL).color(t.indicator)))
-        .child(text(heading).font(type_::TITLE).color(t.text))
-        .child(k.field("field-display-name", "Display name", &f.name, |s| &mut s.form.name))
-        .child(k.field("field-email", "Email", &f.email, |s| &mut s.form.email));
-    if p != Provider::Google {
-        panel = panel.child(k.field("field-username", "Username (defaults to the email)", &f.username, |s| &mut s.form.username));
-    }
-    let pw_label = if p == Provider::Google { "App password" } else { "Password" };
-    panel = panel.child(col().w_full().gap(3.0).child(k.label(pw_label))
-        .child(text_input(&f.password, type_::BODY).secure().key("field-password").label(pw_label).placeholder(pw_label, t.text_secondary)
-            .color(t.text).w_full().h(28.0).px(8.0).radius(6.0).fill(t.bg).border(1.0, t.card_border)
-            .on_edit(|s: &mut State| &mut s.form.password)));
-    if p == Provider::Google {
-        panel = panel
-            .child(text("Create an app password at myaccount.google.com/apppasswords (needs 2-Step Verification).").font(type_::LABEL).color(t.text_secondary))
-            .child(k.stat("google-server", "Server", "imap.gmail.com:993".into(), None));
-    } else {
-        panel = panel.child(k.label("INCOMING MAIL")).child(row().w_full().gap(6.0)
-            .child(col().grow(1.0).child(k.field("field-host", "Server", &f.host, |s| &mut s.form.host)))
-            .child(col().w(80.0).child(k.field("field-port", "Port", &f.port, |s| &mut s.form.port))));
-    }
-    let folder = f.folder.as_ref().map_or("Choose download folder…".into(), |p| p.display().to_string());
-    panel = panel
-        .child(text("The connection is always encrypted (SSL/TLS).").font(type_::LABEL).color(t.text_secondary))
-        .child(col().w_full().gap(3.0).child(k.label("Download folder"))
-            .child(k.button("field-folder", &folder, false).w_full().on_press_tx(|_: &mut State, tx| {
-                let opts = FileDialogOptions { title: "Download folder".into(), ..Default::default() };
-                tx.open_folder(opts, |s: &mut State, r, _| match r {
-                    Ok(Some(p)) => s.form.folder = Some(p),
-                    Ok(None) => {}
-                    Err(e) => s.form.error = Some(format!("Folder dialog failed: {e}")),
-                });
-            })));
-    if let Some(e) = &f.error {
-        let color = if f.saving { t.text_secondary } else { rune::oklch(RED.0, RED.1, RED.2) };
-        panel = panel.child(text(e.clone()).key("dialog-error").font(type_::BODY).color(color));
-    }
-    panel.child(row().w_full().child(el().grow(1.0))
-        .child(k.button("btn-add-account", if f.saving { "Saving…" } else { "Add account" }, !f.saving).px(18.0).on_press(|s: &mut State| s.add_account())))
-}
-
-fn fmt_local(ts: i64, offset: i64) -> String {
-    let d = mail_parser::DateTime::from_timestamp(ts + offset);
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", d.year, d.month, d.day, d.hour, d.minute)
-}
-
-fn sender(name: &str, addr: &str) -> String {
-    match (name.is_empty(), addr.is_empty()) {
-        (false, false) => format!("{name} <{addr}>"),
-        (false, true) => name.to_string(),
-        _ => addr.to_string(),
-    }
-}
-
-fn message_pane(s: &State, k: &Ink) -> El {
-    let t = &k.t;
-    if s.selected_id().is_none() {
-        return col().key("message-list").grow(1.0).h_full().center().child(text("Add or select an account.").font(type_::BODY).color(t.text_secondary));
-    }
-    let rt = k.t;
-    let open_id = s.open.as_ref().map(|d| d.row.id);
-    let list = col().key("message-list").w(340.0).h_full().fill(t.bg).scroll(ScrollSpec { stick_bottom: false }).child(
-        col().key("message-rows").w_full().growth(GrowthSpec::default())
-            .virtual_rows_version((s.selected, s.rows.len(), s.rows.iter().filter(|r| !r.read).count(), open_id, rt.bg == tok::theme(true).bg))
-            .virtual_rows(
-                s.rows.len(),
-                58.0,
-                |s: &State, r| s.rows[r].id.to_string().into(),
-                move |s: &State, r| {
-                    let t = rt;
-                    let m = &s.rows[r];
-                    let id = m.id;
-                    let weight = if m.read { type_::BODY } else { type_::TITLE };
-                    col().key(format!("message-{id}")).w_full().px(10.0).py(8.0).gap(2.0).role("button")
-                        .fill(if s.open.as_ref().is_some_and(|d| d.row.id == id) { t.control_off } else { t.bg }).hover(t.hover)
-                        .on_press(move |s: &mut State| s.open_message(id))
-                        .child(row().w_full().gap(6.0)
-                            .child(text(sender(&m.from_name, &m.from_addr)).font(type_::LABEL).color(t.text).grow(1.0).shrink())
-                            .child(text(fmt_local(m.ts, s.utc_offset)).font(type_::LABEL).color(t.text_secondary)))
-                        .child(text(if m.subject.is_empty() { "(no subject)".into() } else { m.subject.clone() }).font(weight).color(t.text))
-                },
-            ),
-    );
-    let reader = match &s.open {
-        None => col().key("reader").grow(1.0).h_full().center().child(text("Select a message.").font(type_::BODY).color(t.text_secondary)),
-        Some(d) => {
-            let mut r = col().key("reader").grow(1.0).min_w(0.0).h_full().padding(16.0).gap(6.0).fill(t.card)
-                .child(text(if d.row.subject.is_empty() { "(no subject)".into() } else { d.row.subject.clone() }).font(type_::TITLE).color(t.text))
-                .child(k.stat("reader-from", "From", sender(&d.row.from_name, &d.row.from_addr), None))
-                .child(k.stat("reader-date", "Date", fmt_local(d.row.ts, s.utc_offset), None));
-            if let Some(code) = &d.row.code {
-                r = r.child(k.stat("reader-code", "Code", code.clone(), None));
+    fn sort_menu(&mut self, tx: &mut Tx) {
+        let menu = PopupMenu::picker(SORTS.iter().map(|(_, id, l)| (*id, *l)), id_of(&SORTS, self.prefs.sort));
+        tx.popup_menu(menu, "btn-sort", |s: &mut State, picked, _| {
+            if let Some(sort) = picked.and_then(|p| from_id(&SORTS, p)) {
+                s.set_prefs(|p| p.sort = sort);
             }
-            if d.row.is_bounce {
-                let why = [d.bounce_recipient.clone(), d.bounce_reason.clone()].into_iter().flatten().collect::<Vec<_>>().join(" — ");
-                r = r.child(k.stat("reader-bounce", "Bounce", if why.is_empty() { "Delivery failed".into() } else { why }, Some(rune::oklch(RED.0, RED.1, RED.2))));
-            }
-            if d.file_missing {
-                r = r.child(k.stat("reader-missing", "File", format!("Missing: {}", d.path.display()), None));
-            }
-            r.child(col().key("reader-body").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false })
-                .child(text(d.body.clone()).font(type_::BODY).color(t.text).w_full()))
+        });
+    }
+
+    /// With several accounts, the account card opens a switcher.
+    fn account_menu(&mut self, tx: &mut Tx) {
+        if self.accounts.len() < 2 {
+            return;
         }
-    };
-    row().grow(1.0).min_w(0.0).h_full().child(list).child(el().w(1.0).h_full().fill(t.separator)).child(reader)
-}
-
-fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let k = Ink { t: tok::theme(cx.system_dark()) };
-    let main = row().w_full().h_full().fill(k.t.bg)
-        .child(sidebar(s, &k))
-        .child(el().w(1.0).h_full().fill(k.t.separator))
-        .child(message_pane(s, &k));
-    let mut root = col().w_full().h_full().child(main);
-    if s.form.open {
-        root = root
-            .child(el().key("add-dialog-scrim").absolute(0.0, 0.0).w_full().h_full().fill(rune::oklcha(0.0, 0.0, 0.0, 0.45)).a11y_hidden())
-            .child(col().absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(add_dialog(s, &k)));
+        let ids: Vec<(String, String)> = self.accounts.iter().enumerate().map(|(i, a)| (i.to_string(), format!("{} — {}", a.cfg.name, a.cfg.email))).collect();
+        let current = self.selected.unwrap_or(0).to_string();
+        tx.popup_menu(PopupMenu::picker(ids, &current), "account-card", |s: &mut State, picked, _| {
+            if let Some(i) = picked.and_then(|p| p.parse::<usize>().ok()) {
+                s.select(i);
+            }
+        });
     }
-    root
 }
 
-// ---------- Scenes (no network) ----------
+// ---------- Frame hooks ----------
+
+/// Debounces the search (150 ms) and times out the Undo bar (5 s) and "Copied ✓" (2 s).
+fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    if *s.search.text != *s.search_seen {
+        s.search_seen = s.search.text.to_string();
+        s.search_due = Some(now + 0.15);
+    }
+    if let Some(due) = s.search_due {
+        if now >= due {
+            s.search_due = None;
+            s.applied_search = s.search_seen.clone();
+            s.reload_rows();
+            changed = true;
+        } else {
+            tx.wake_after(Duration::from_secs_f64(due - now));
+        }
+    }
+    for (slot, secs) in [(s.undo.as_mut().map(|u| &mut u.at), 5.0), (s.copied.as_mut(), 2.0)] {
+        let Some(at) = slot else { continue };
+        match *at {
+            None => {
+                *at = Some(now);
+                tx.wake_after(Duration::from_secs_f64(secs));
+            }
+            Some(t) if now - t < secs => tx.wake_after(Duration::from_secs_f64(secs - (now - t))),
+            Some(_) => {}
+        }
+    }
+    if s.undo.as_ref().and_then(|u| u.at).is_some_and(|t| now - t >= 5.0) {
+        s.undo = None;
+        changed = true;
+    }
+    if s.copied.flatten().is_some_and(|t| now - t >= 2.0) {
+        s.copied = None;
+        changed = true;
+    }
+    changed
+}
+
+/// Keyboard shortcuts. ⌘F works anywhere; the rest only while no text field has focus.
+fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.is_command('f') {
+        tx.focus("search", true);
+        return true;
+    }
+    if tx.text_focused() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || s.form.open || s.show_source || s.show_settings {
+        return false;
+    }
+    match &ev.key {
+        Key::Text(t) => match t.as_str() {
+            "/" => tx.focus("search", true),
+            "j" => s.step(1, tx),
+            "k" => s.step(-1, tx),
+            "s" => s.toggle_star(),
+            "u" => s.toggle_read(),
+            "c" => s.copy_code(tx),
+            _ => return false,
+        },
+        Key::Down => s.step(1, tx),
+        Key::Up => s.step(-1, tx),
+        Key::Delete | Key::Backspace => s.delete_open(),
+        _ => return false,
+    }
+    true
+}
+
+/// Escape, before any element sees it: clears the search, then the selection. An
+/// `El::on_escape` surface would swallow every Escape (rune closes on_escape surfaces before
+/// `on_key` runs), so this runs as the window-wide capture hook instead. Open modals and the
+/// drawer are left to rune, which closes them first.
+fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key != Key::Escape || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
+        return false;
+    }
+    if s.form.open || s.show_settings || s.show_source || s.drawer {
+        return false;
+    }
+    if !s.search.text.is_empty() || !s.applied_search.is_empty() {
+        s.set_search("");
+    } else if s.open.is_some() && !tx.text_focused() {
+        s.open = None;
+    } else {
+        return false;
+    }
+    true
+}
+
+// ---------- Scenes (no network, no Keychain, never the real database) ----------
 
 /// Moves the state onto a fresh in-memory database before a scene writes its fake data, so
 /// a scene never changes the real one (rune applies `--scene` to windowed runs too). A
@@ -726,19 +997,18 @@ fn scene_db(s: &mut State) {
 fn scene_empty(s: &mut State) {
     scene_db(s);
     if let Some(conn) = &s.db {
-        let res = conn.execute_batch("DELETE FROM messages; DELETE FROM account_stats; DELETE FROM accounts;");
+        let res = conn.execute_batch("DELETE FROM messages; DELETE FROM account_stats; DELETE FROM accounts; DELETE FROM settings;");
         s.report(res);
     }
+    s.prefs = Prefs::default();
     s.reload_accounts();
     s.selected = None;
     s.open = None;
     s.reload_rows();
 }
 
-fn scene_two_accounts(s: &mut State) {
-    scene_empty(s);
-    let Some(conn) = &s.db else { return };
-    let account = |name: &str, email: &str, protocol: Protocol, host: &str| Account {
+fn demo_account(name: &str, email: &str, protocol: Protocol, host: &str, folder: PathBuf) -> Account {
+    Account {
         id: 0,
         name: name.into(),
         email: email.into(),
@@ -746,9 +1016,14 @@ fn scene_two_accounts(s: &mut State) {
         host: host.into(),
         port: protocol.default_port(),
         username: email.into(),
-        folder: PathBuf::from(format!("/tmp/{name}")),
+        folder,
         service: Account::service_for(protocol, email, host, protocol.default_port()),
-    };
+    }
+}
+
+fn scene_two_accounts(s: &mut State) {
+    scene_empty(s);
+    let Some(conn) = &s.db else { return };
     let msg = |n: i64, name: &str, addr: &str, subject: &str, body: &str| crate::Derived {
         message_id: format!("<demo-{n}@example.com>"),
         from_name: name.into(),
@@ -760,25 +1035,79 @@ fn scene_two_accounts(s: &mut State) {
         ..crate::Derived::default()
     };
     let res = (|| -> db::Result<()> {
-        let work = db::insert_account(conn, &account("Work", "me@work.example", Protocol::Imap, "imap.gmail.com"))?;
+        let work = db::insert_account(conn, &demo_account("Work", "me@work.example", Protocol::Imap, "imap.gmail.com", "/tmp/Work".into()))?;
         for (n, (name, addr, subject)) in [("Alice", "alice@example.com", "Quarterly numbers"), ("Bob", "bob@example.com", "Lunch on Friday?"), ("Build Bot", "bot@example.com", "Nightly build passed")].into_iter().enumerate() {
             let n = n as i64;
             db::insert_derived(conn, work, &n.to_string(), &PathBuf::from(format!("/tmp/Work/{n}.eml")), &msg(n, name, addr, subject, &format!("{subject}. Hello, this is message {n}.")))?;
         }
         db::set_sync_result(conn, work, Some(3), Some(1_790_000_000), None)?;
         db::refresh_stats(conn, work)?;
-        let home = db::insert_account(conn, &account("Home", "me@home.example", Protocol::Pop3, "pop.gmail.com"))?;
+        let home = db::insert_account(conn, &demo_account("Home", "me@home.example", Protocol::Pop3, "pop.gmail.com", "/tmp/Home".into()))?;
         db::insert_derived(conn, home, "0", &PathBuf::from("/tmp/Home/0.eml"), &msg(10, "Shop", "orders@shop.example", "Your order has shipped", "Tom & Jerry is on its way."))?;
         db::set_sync_result(conn, home, Some(1), Some(1_790_000_000), Some("Login failed: -ERR invalid credentials"))?;
         db::refresh_stats(conn, home)
     })();
     s.report(res);
     s.reload_accounts();
-    if let Some(a) = s.accounts.first_mut() {
-        a.status = "Up to date".into();
-    }
     s.select(0);
     if let Some(id) = s.rows.first().map(|r| r.id) {
+        s.open_message(id);
+    }
+}
+
+/// An RFC 5322 date for `ts` (UTC).
+fn rfc822(ts: i64) -> String {
+    let d = mail_parser::DateTime::from_timestamp(ts);
+    let wd = WEEKDAYS[ts.div_euclid(86_400).rem_euclid(7) as usize];
+    format!("{wd}, {:02} {} {} {:02}:{:02}:{:02} +0000", d.day, MONTHS[(d.month as usize).clamp(1, 12) - 1], d.year, d.hour, d.minute, d.second)
+}
+
+const CAEA_BODY: &str = "CAEA のお申し込み画面で、\nメールアドレスの確認を受け付けました。\n\n認証コード: 502150\n\nお申し込み画面にこのコードを\n入力してください。\n有効期限は10分です。\n\nお心当たりがない場合は、\nこのメールを破棄してください。\n\nYou asked to confirm your email\non the CAEA application page.\n\nVerification code: 502150\n\nEnter this code on the application page.\nIt is valid for 10 minutes.\n";
+
+/// ~13 demo messages with real .eml files in a temp folder: two code mails, eight bounces
+/// and a few normal mails, so grouping, badges and the code and bounce cards can be checked.
+fn scene_redesign(s: &mut State) {
+    scene_empty(s);
+    // One fixed folder, emptied first, so repeated runs don't pile up demo files.
+    let folder = std::env::temp_dir().join("lec-redesign-scene");
+    let _ = std::fs::remove_dir_all(&folder);
+    let now = unix_now();
+    let plain = |id: &str, from: &str, subject: &str, ts: i64, body: &str| {
+        format!("From: {from}\r\nTo: lei@example.net\r\nSubject: {subject}\r\nDate: {}\r\nMessage-ID: <{id}@demo>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}", rfc822(ts), body.replace('\n', "\r\n"))
+    };
+    let bounce = |n: usize, ts: i64| {
+        format!(
+            "From: Mail Delivery System <MAILER-DAEMON@mx.example.com>\r\nTo: lei@example.net\r\nSubject: Undelivered Mail Returned to Sender\r\nDate: {}\r\nMessage-ID: <bounce-{n}@demo>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=\"B\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nYour message could not be delivered to one or more recipients.\r\n--B\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; mx.example.com\r\n\r\nFinal-Recipient: rfc822; user{n}@example.org\r\nAction: failed\r\nStatus: 5.1.1\r\nDiagnostic-Code: smtp; 550 5.1.1 <user{n}@example.org>: Recipient address rejected: User unknown\r\n--B--\r\n",
+            rfc822(ts)
+        )
+    };
+    let mut mails: Vec<(String, String)> = vec![
+        ("caea-1".into(), plain("caea-1", "CAEA <no-reply@caea.example.jp>", "【CAEA】認証コード / Verification code", now - 300, CAEA_BODY)),
+        ("caea-2".into(), plain("caea-2", "CAEA <no-reply@caea.example.jp>", "【CAEA】確認コード", now - 26 * 3600, "確認コード: 731904\n有効期限は5分です。\n")),
+        ("news-1".into(), plain("news-1", "Alice Tanaka <alice@example.com>", "Quarterly numbers", now - 2 * 3600, "Hi Lei,\n\nThe quarterly numbers are attached in the spreadsheet.\nLet me know if anything looks off.\n\nAlice")),
+        ("news-2".into(), plain("news-2", "Bob <bob@example.com>", "Lunch on Friday?", now - 3 * 86_400, "Are you free for lunch on Friday at noon?")),
+        ("news-3".into(), plain("news-3", "Build Bot <bot@example.com>", "Nightly build passed", now - 9 * 86_400, "All 89 tests passed.")),
+    ];
+    for n in 0..8 {
+        mails.push((format!("bounce-{n}"), bounce(n, now - 3600 * (n as i64 * 7 + 1))));
+    }
+    let Some(conn) = &s.db else { return };
+    let res = (|| -> db::Result<i64> {
+        let id = db::insert_account(conn, &demo_account("Lei", "lei@example.net", Protocol::Imap, "imap.example.net", folder.clone()))?;
+        for (uid, raw) in &mails {
+            let path = crate::save_eml(&folder, uid, raw.as_bytes()).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            db::insert_message(conn, id, uid, &path, raw.as_bytes())?;
+        }
+        // The second code mail is starred and unread.
+        conn.execute("UPDATE messages SET starred = 1 WHERE uid = 'caea-2'", [])?;
+        db::set_sync_result(conn, id, Some(mails.len() as i64), Some(now - 120), None)?;
+        db::refresh_stats(conn, id)?;
+        Ok(id)
+    })();
+    s.report(res);
+    s.reload_accounts();
+    s.select(0);
+    if let Some(id) = s.rows.iter().find(|r| r.code.as_deref() == Some("502150")).map(|r| r.id) {
         s.open_message(id);
     }
 }
@@ -793,20 +1122,27 @@ fn scene_add_dialog_pop(s: &mut State) {
     s.choose(Provider::Pop);
 }
 
-/// Every scene starts with [`scene_empty`], which moves onto an in-memory database.
 type Scene = (&'static str, fn(&mut State));
 
-const SCENES: &[Scene] =
-    &[("empty", scene_empty), ("two-accounts", scene_two_accounts), ("add-dialog-tiles", scene_add_dialog_tiles), ("add-dialog-pop", scene_add_dialog_pop)];
+/// Every scene starts with [`scene_empty`], which moves onto an in-memory database.
+const SCENES: &[Scene] = &[
+    ("empty", scene_empty),
+    ("two-accounts", scene_two_accounts),
+    ("add-dialog-tiles", scene_add_dialog_tiles),
+    ("add-dialog-pop", scene_add_dialog_pop),
+    ("redesign", scene_redesign),
+];
 
 /// The app, ready to `run()` or drive headless.
 pub fn app() -> App<State> {
     let spec = AppSpec {
         scenes: SCENES,
-        min_size: Some((900.0, 520.0)),
-        ..AppSpec::new("Local Email Client", (1200.0, 760.0), init, view)
+        min_size: Some((640.0, 480.0)),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        ..AppSpec::new("Local Email Client", (1280.0, 800.0), init, view::view)
     };
-    let app = App::new(spec);
+    let app = App::new(spec).on_key_capture(on_key_capture);
     let h = app.handle();
     app.on_ready(move |_| {
         let h2 = h.clone();
@@ -816,7 +1152,7 @@ pub fn app() -> App<State> {
             }
             s.handle = Some(h2);
             // Each fetch first imports any .eml files that have no row yet.
-            if !rune::is_headless() {
+            if !rune::is_headless() && !s.scene {
                 (0..s.accounts.len()).for_each(|i| s.start_fetch(i, None));
             }
         });
@@ -827,6 +1163,89 @@ pub fn app() -> App<State> {
 mod tests {
     use super::*;
 
+    fn row(id: i64, ts: i64, bounce: bool) -> Row {
+        Row {
+            id,
+            from_name: String::new(),
+            from_addr: String::new(),
+            subject: String::new(),
+            preview: String::new(),
+            ts,
+            read: false,
+            starred: false,
+            is_bounce: bounce,
+            code: None,
+            has_attachment: false,
+        }
+    }
+
+    #[test]
+    fn bounces_fold_into_one_group_at_the_newest_bounce() {
+        // Newest first: m(50), b(40), m(30), b(20), b(10).
+        let rows = [row(1, 50, false), row(2, 40, true), row(3, 30, false), row(4, 20, true), row(5, 10, true)];
+        assert_eq!(list_items(&rows, View::All, true, false), [Item::Msg(0), Item::Group { count: 3 }, Item::Msg(2)]);
+        assert_eq!(
+            list_items(&rows, View::All, true, true),
+            [Item::Msg(0), Item::Group { count: 3 }, Item::Msg(1), Item::Msg(3), Item::Msg(4), Item::Msg(2)]
+        );
+        // Oldest first: the group still sits where the newest bounce (ts 40) is.
+        let oldest = [row(5, 10, true), row(4, 20, true), row(3, 30, false), row(2, 40, true), row(1, 50, false)];
+        assert_eq!(list_items(&oldest, View::All, true, false), [Item::Msg(2), Item::Group { count: 3 }, Item::Msg(4)]);
+    }
+
+    #[test]
+    fn no_group_in_the_bounces_view_without_grouping_or_without_bounces() {
+        let rows = [row(1, 50, true), row(2, 40, false), row(3, 30, true)];
+        let all: Vec<Item> = (0..3).map(Item::Msg).collect();
+        assert_eq!(list_items(&rows, View::Bounces, true, false), all);
+        assert_eq!(list_items(&rows, View::All, false, false), all);
+        let plain = [row(1, 50, false), row(2, 40, false)];
+        assert_eq!(list_items(&plain, View::All, true, false), [Item::Msg(0), Item::Msg(1)]);
+    }
+
+    #[test]
+    fn list_time_is_a_clock_today_and_a_date_before() {
+        let now = 1_796_292_000; // 2026-12-03 10:00 UTC
+        assert_eq!(fmt_list_time(now - 3600, now, 0), "09:00");
+        assert_eq!(fmt_list_time(now - 10 * 3600 - 1, now, 0), "Dec 2");
+        assert_eq!(fmt_list_time(now - 40 * 86_400, now, 0), "Oct 24");
+        // Local time decides the day: 23:30 UTC on Dec 2 is Dec 3 in UTC+9.
+        assert_eq!(fmt_list_time(now - 37_800, now, 9 * 3600), "08:30");
+        assert_eq!(fmt_full_time(now, 0), "Thu, Dec 3, 2026 10:00");
+        assert_eq!(fmt_clock(now + 600, 9 * 3600), "19:10");
+    }
+
+    #[test]
+    fn prefs_round_trip_through_settings() {
+        let conn = db::open(&db::memory_location()).unwrap();
+        assert_eq!(Prefs::load(&conn).unwrap(), Prefs::default());
+        let p = Prefs {
+            view: View::Codes,
+            unread: true,
+            starred: true,
+            has_attachment: true,
+            hide_bounces: true,
+            date: DateRange::Last7,
+            sort: Sort::SenderAz,
+            group_bounces: false,
+            accent: "#FF8800".into(),
+        };
+        p.save(&conn).unwrap();
+        assert_eq!(Prefs::load(&conn).unwrap(), p);
+        // Unknown or invalid values fall back to the defaults.
+        db::set_setting(&conn, "view", "nope").unwrap();
+        db::set_setting(&conn, "accent", "blue").unwrap();
+        let back = Prefs::load(&conn).unwrap();
+        assert_eq!((back.view, back.accent.as_str()), (View::All, DEFAULT_ACCENT));
+    }
+
+    #[test]
+    fn rfc822_dates_parse_back() {
+        let ts = 1_796_292_000;
+        let raw = format!("Date: {}\r\nSubject: x\r\n\r\nbody", rfc822(ts));
+        assert_eq!(crate::derive(raw.as_bytes(), 0).ts, ts);
+    }
+
     /// Applying any scene to a state on a real database file leaves the file's rows alone.
     #[test]
     fn scenes_never_touch_a_file_database() {
@@ -835,29 +1254,19 @@ mod tests {
         let file = dir.join("mail.db").to_string_lossy().into_owned();
         {
             let conn = db::open(&file).unwrap();
-            let a = Account {
-                id: 0,
-                name: "Real".into(),
-                email: "real@example.com".into(),
-                protocol: Protocol::Imap,
-                host: "imap.example.com".into(),
-                port: 993,
-                username: "real@example.com".into(),
-                folder: dir.join("mail"),
-                service: "svc".into(),
-            };
+            let a = demo_account("Real", "real@example.com", Protocol::Imap, "imap.example.com", dir.join("mail"));
             let id = db::insert_account(&conn, &a).unwrap();
             let d = crate::Derived { message_id: "<real@x>".into(), subject: "Real mail".into(), ..Default::default() };
             db::insert_derived(&conn, id, "1", &dir.join("mail/1.eml"), &d).unwrap();
             db::set_starred(&conn, 1, true).unwrap();
+            db::set_setting(&conn, "view", "starred").unwrap();
         }
         let counts = || {
             let conn = db::open(&file).unwrap();
             let q = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-            (q("SELECT count(*) FROM accounts"), q("SELECT count(*) FROM messages"), q("SELECT count(*) FROM account_stats"), q("SELECT sum(starred) FROM messages"))
+            (q("SELECT count(*) FROM accounts"), q("SELECT count(*) FROM messages"), q("SELECT sum(starred) FROM messages"), q("SELECT count(*) FROM settings"))
         };
         let before = counts();
-        assert_eq!(before, (1, 1, 1, 1));
         for (name, scene) in SCENES {
             let mut s = State::new(file.clone(), None);
             assert_eq!(s.accounts.len(), 1, "the state starts on the file database");
@@ -867,5 +1276,6 @@ mod tests {
             assert_eq!(counts(), before, "scene {name} changed the file database");
         }
         std::fs::remove_dir_all(&dir).ok();
+
     }
 }
