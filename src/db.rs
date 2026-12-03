@@ -1,0 +1,650 @@
+//! SQLite store: accounts, cached per-account stats, messages with derived fields, and settings.
+//!
+//! One [`Connection`] per thread (it is not `Sync`): the UI thread opens one, and each
+//! background task opens its own with [`open`] on the same [`Location`].
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, ToSql, params};
+use serde::Deserialize;
+
+use crate::{Account, Protocol, derive};
+
+pub type Result<T> = rusqlite::Result<T>;
+
+/// Where the database lives: a file path, or a shared in-memory database URI.
+pub type Location = String;
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE accounts(
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL,
+    username TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    keychain_service TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX accounts_email_protocol ON accounts(lower(email), protocol);
+
+CREATE TABLE account_stats(
+    account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    server_total INTEGER,
+    downloaded INTEGER NOT NULL DEFAULT 0,
+    unread INTEGER NOT NULL DEFAULT 0,
+    starred INTEGER NOT NULL DEFAULT 0,
+    codes INTEGER NOT NULL DEFAULT 0,
+    bounces INTEGER NOT NULL DEFAULT 0,
+    attachments INTEGER NOT NULL DEFAULT 0,
+    last_sync INTEGER,
+    last_error TEXT,
+    updated_at INTEGER
+);
+
+CREATE TABLE messages(
+    id INTEGER PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    uid TEXT NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    message_id TEXT NOT NULL DEFAULT '',
+    from_name TEXT NOT NULL DEFAULT '',
+    from_addr TEXT NOT NULL DEFAULT '',
+    to_addr TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL DEFAULT '',
+    preview TEXT NOT NULL DEFAULT '',
+    ts INTEGER NOT NULL DEFAULT 0,
+    read INTEGER NOT NULL DEFAULT 0,
+    starred INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    is_bounce INTEGER NOT NULL DEFAULT 0,
+    bounce_recipient TEXT,
+    bounce_reason TEXT,
+    code TEXT,
+    code_expires_at INTEGER,
+    has_attachment INTEGER NOT NULL DEFAULT 0,
+    search_text TEXT NOT NULL DEFAULT '',
+    UNIQUE(account_id, uid)
+);
+CREATE UNIQUE INDEX messages_message_id ON messages(account_id, message_id) WHERE message_id <> '';
+CREATE INDEX messages_list ON messages(account_id, deleted, ts);
+CREATE INDEX messages_read ON messages(account_id, read);
+CREATE INDEX messages_starred ON messages(account_id, starred);
+CREATE INDEX messages_bounce ON messages(account_id, is_bounce);
+CREATE INDEX messages_code ON messages(account_id, ts) WHERE code IS NOT NULL;
+CREATE INDEX messages_attachment ON messages(account_id, has_attachment);
+CREATE INDEX messages_from ON messages(account_id, from_addr);
+
+CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+";
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+// ---------- Opening ----------
+
+/// `$LOCAL_EMAIL_CLIENT_DB`, or `~/Library/Application Support/local-email-client/mail.db`.
+/// Headless runs without the override get a private in-memory database, so they never
+/// touch the real one.
+pub fn default_location() -> Location {
+    if let Some(p) = std::env::var_os("LOCAL_EMAIL_CLIENT_DB") {
+        return p.to_string_lossy().into_owned();
+    }
+    if rune::is_headless() {
+        return memory_location();
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    home.join("Library/Application Support/local-email-client/mail.db").to_string_lossy().into_owned()
+}
+
+/// A fresh in-memory database shared by every connection this process opens on it
+/// (while at least one stays open).
+pub fn memory_location() -> Location {
+    static N: AtomicU64 = AtomicU64::new(0);
+    format!("file:lec-memory-{}-{}?mode=memory&cache=shared", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Opens (creating if needed) the database at `loc` and brings its schema up to date.
+pub fn open(loc: &str) -> Result<Connection> {
+    if !loc.starts_with("file:")
+        && let Some(dir) = Path::new(loc).parent()
+    {
+        std::fs::create_dir_all(dir).ok();
+    }
+    let conn = Connection::open_with_flags(loc, OpenFlags::default() | OpenFlags::SQLITE_OPEN_URI)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    // WAL for files; an in-memory database answers "memory" and stays as it is.
+    conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    migrate(&conn)?;
+    Ok(conn)
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version < 1 {
+        conn.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
+    }
+    Ok(())
+}
+
+// ---------- Accounts ----------
+
+fn protocol_of(s: &str) -> Protocol {
+    if s == "POP3" { Protocol::Pop3 } else { Protocol::Imap }
+}
+
+pub fn accounts(conn: &Connection) -> Result<Vec<Account>> {
+    let mut st = conn.prepare("SELECT id, name, email, protocol, host, port, username, folder, keychain_service FROM accounts ORDER BY id")?;
+    st.query_map([], |r| {
+        Ok(Account {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            email: r.get(2)?,
+            protocol: protocol_of(&r.get::<_, String>(3)?),
+            host: r.get(4)?,
+            port: r.get(5)?,
+            username: r.get(6)?,
+            folder: PathBuf::from(r.get::<_, String>(7)?),
+            service: r.get(8)?,
+        })
+    })?
+    .collect()
+}
+
+/// Saves a new account and returns its id.
+pub fn insert_account(conn: &Connection, a: &Account) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO accounts(name, email, protocol, host, port, username, folder, keychain_service, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![a.name, a.email, a.protocol.name(), a.host, a.port, a.username, a.folder.to_string_lossy(), a.service, now()],
+    )?;
+    let id = conn.last_insert_rowid();
+    conn.execute("INSERT OR IGNORE INTO account_stats(account_id) VALUES (?1)", [id])?;
+    Ok(id)
+}
+
+/// An account as `accounts.json` stored it.
+#[derive(Deserialize)]
+struct JsonAccount {
+    name: String,
+    email: String,
+    protocol: Protocol,
+    host: String,
+    port: u16,
+    username: String,
+    folder: PathBuf,
+    #[serde(default)]
+    last_sync: Option<i64>,
+    #[serde(default)]
+    total: Option<i64>,
+}
+
+/// Imports the accounts in `json` (with their last sync and server total) until one import
+/// has succeeded; that is recorded as the `accounts_json_imported` setting, so a failed
+/// import is retried at the next launch. Accounts already present (same email and protocol)
+/// are skipped. The file is left in place. Returns how many accounts were added.
+pub fn import_accounts_json(conn: &Connection, json: &Path) -> std::result::Result<usize, String> {
+    const DONE: &str = "accounts_json_imported";
+    if get_setting(conn, DONE).map_err(|e| e.to_string())?.is_some() || !json.is_file() {
+        return Ok(0);
+    }
+    let bytes = std::fs::read(json).map_err(|e| format!("Could not read {}: {e}", json.display()))?;
+    let list: Vec<JsonAccount> = serde_json::from_slice(&bytes).map_err(|e| format!("Could not parse {}: {e}", json.display()))?;
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let mut n = 0;
+    for j in list {
+        let a = Account {
+            id: 0,
+            service: Account::service_for(j.protocol, &j.username, &j.host, j.port),
+            name: j.name,
+            email: j.email,
+            protocol: j.protocol,
+            host: j.host,
+            port: j.port,
+            username: j.username,
+            folder: j.folder,
+        };
+        let id = match insert_account(&tx, &a) {
+            Ok(id) => id,
+            // Already there (an earlier entry, or an account the user added): keep it.
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        tx.execute("UPDATE account_stats SET server_total = ?2, last_sync = ?3 WHERE account_id = ?1", params![id, j.total, j.last_sync])
+            .map_err(|e| e.to_string())?;
+        n += 1;
+    }
+    set_setting(&tx, DONE, "1").map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+// ---------- Messages: writing ----------
+
+/// Whether the account already has a row for this server id, deleted or not.
+pub fn has_uid(conn: &Connection, account: i64, uid: &str) -> Result<bool> {
+    conn.query_row("SELECT 1 FROM messages WHERE account_id = ?1 AND uid = ?2", params![account, uid], |_| Ok(()))
+        .optional()
+        .map(|r| r.is_some())
+}
+
+/// Inserts a row with precomputed fields. Returns true when a new visible message was
+/// added, false for a duplicate:
+/// - same uid or path: nothing is inserted;
+/// - same Message-ID under another uid: a hidden row (deleted, empty Message-ID) is inserted
+///   for this uid and path, so the file is never downloaded or parsed again.
+pub fn insert_derived(conn: &Connection, account: i64, uid: &str, path: &Path, d: &derive::Derived) -> Result<bool> {
+    if insert_row(conn, account, uid, path, d, &d.message_id, false)? {
+        return Ok(true);
+    }
+    let taken: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE (account_id = ?1 AND uid = ?2) OR path = ?3)",
+        params![account, uid, path.to_string_lossy()],
+        |r| r.get(0),
+    )?;
+    if !taken && !d.message_id.is_empty() {
+        insert_row(conn, account, uid, path, d, "", true)?;
+    }
+    Ok(false)
+}
+
+fn insert_row(conn: &Connection, account: i64, uid: &str, path: &Path, d: &derive::Derived, message_id: &str, deleted: bool) -> Result<bool> {
+    let n = conn.execute(
+        "INSERT OR IGNORE INTO messages(account_id, uid, path, message_id, from_name, from_addr, to_addr, subject, preview, ts,
+            is_bounce, bounce_recipient, bounce_reason, code, code_expires_at, has_attachment, search_text, deleted)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        params![
+            account,
+            uid,
+            path.to_string_lossy(),
+            message_id,
+            d.from_name,
+            d.from_addr,
+            d.to_addr,
+            d.subject,
+            d.preview,
+            d.ts,
+            d.bounce.is_some(),
+            d.bounce.as_ref().and_then(|b| b.recipient.clone()),
+            d.bounce.as_ref().and_then(|b| b.reason.clone()),
+            d.code,
+            d.code_expires_at,
+            d.has_attachment,
+            d.search_text,
+            deleted,
+        ],
+    )?;
+    Ok(n == 1)
+}
+
+/// Parses `raw` and inserts it (see [`insert_derived`]).
+pub fn insert_message(conn: &Connection, account: i64, uid: &str, path: &Path, raw: &[u8]) -> Result<bool> {
+    insert_derived(conn, account, uid, path, &derive::derive(raw, now()))
+}
+
+const RECONCILE_BATCH: usize = 200;
+
+/// Imports every `.eml` in the account's folder that has no row yet (first migration, or a
+/// crash between saving a file and inserting it). Files are only read. Returns how many
+/// files were parsed; each gets a row (hidden when it duplicates another message), so a
+/// later run parses none of them again.
+pub fn reconcile(conn: &Connection, a: &Account) -> Result<usize> {
+    let Ok(dir) = std::fs::read_dir(&a.folder) else { return Ok(0) };
+    let known: HashSet<String> = {
+        let mut st = conn.prepare("SELECT path FROM messages")?;
+        st.query_map([], |r| r.get(0))?.collect::<Result<_>>()?
+    };
+    let new: Vec<(PathBuf, String)> = dir
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !known.contains(p.to_string_lossy().as_ref()))
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).and_then(crate::uid_from_file_name).map(|uid| (p, uid)))
+        .collect();
+    // One transaction per batch: fast for thousands of files, without holding the write lock
+    // (and blocking the UI's read/star writes) for the whole import.
+    let mut parsed = 0;
+    for batch in new.chunks(RECONCILE_BATCH) {
+        let tx = conn.unchecked_transaction()?;
+        for (path, uid) in batch {
+            let Ok(raw) = std::fs::read(path) else { continue };
+            insert_message(&tx, a.id, uid, path, &raw)?;
+            parsed += 1;
+        }
+        tx.commit()?;
+    }
+    Ok(parsed)
+}
+
+/// Records the outcome of a fetch. `server_total` and `last_sync` are kept when `None`.
+pub fn set_sync_result(conn: &Connection, account: i64, server_total: Option<i64>, last_sync: Option<i64>, last_error: Option<&str>) -> Result<()> {
+    conn.execute("INSERT OR IGNORE INTO account_stats(account_id) VALUES (?1)", [account])?;
+    conn.execute(
+        "UPDATE account_stats SET server_total = coalesce(?2, server_total), last_sync = coalesce(?3, last_sync), last_error = ?4
+         WHERE account_id = ?1",
+        params![account, server_total, last_sync, last_error],
+    )?;
+    Ok(())
+}
+
+/// The stats job: recounts an account's messages into `account_stats`.
+pub fn refresh_stats(conn: &Connection, account: i64) -> Result<()> {
+    conn.execute("INSERT OR IGNORE INTO account_stats(account_id) VALUES (?1)", [account])?;
+    conn.execute(
+        "UPDATE account_stats SET
+            (downloaded, unread, starred, codes, bounces, attachments) = (
+                SELECT count(*), coalesce(sum(read = 0), 0), coalesce(sum(starred), 0), count(code),
+                       coalesce(sum(is_bounce), 0), coalesce(sum(has_attachment), 0)
+                FROM messages WHERE account_id = ?1 AND deleted = 0),
+            updated_at = ?2
+         WHERE account_id = ?1",
+        params![account, now()],
+    )?;
+    Ok(())
+}
+
+fn set_flag(conn: &Connection, id: i64, column: &str, on: bool) -> Result<i64> {
+    conn.query_row(&format!("UPDATE messages SET {column} = ?2 WHERE id = ?1 RETURNING account_id"), params![id, on], |r| r.get(0))
+}
+
+/// Each of these returns the message's account id, so the caller can schedule the stats job.
+pub fn set_read(conn: &Connection, id: i64, read: bool) -> Result<i64> {
+    set_flag(conn, id, "read", read)
+}
+pub fn set_starred(conn: &Connection, id: i64, starred: bool) -> Result<i64> {
+    set_flag(conn, id, "starred", starred)
+}
+/// Hides the message. Its row stays, so it is never downloaded again; the file is kept.
+pub fn soft_delete(conn: &Connection, id: i64) -> Result<i64> {
+    set_flag(conn, id, "deleted", true)
+}
+pub fn undelete(conn: &Connection, id: i64) -> Result<i64> {
+    set_flag(conn, id, "deleted", false)
+}
+
+// ---------- Reading ----------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stats {
+    pub server_total: Option<i64>,
+    pub downloaded: i64,
+    pub unread: i64,
+    pub starred: i64,
+    pub codes: i64,
+    pub bounces: i64,
+    pub attachments: i64,
+    pub last_sync: Option<i64>,
+    pub last_error: Option<String>,
+    pub updated_at: Option<i64>,
+}
+
+/// The cached stats for an account (all zero before the first stats job).
+pub fn stats(conn: &Connection, account: i64) -> Result<Stats> {
+    conn.query_row(
+        "SELECT server_total, downloaded, unread, starred, codes, bounces, attachments, last_sync, last_error, updated_at
+         FROM account_stats WHERE account_id = ?1",
+        [account],
+        |r| {
+            Ok(Stats {
+                server_total: r.get(0)?,
+                downloaded: r.get(1)?,
+                unread: r.get(2)?,
+                starred: r.get(3)?,
+                codes: r.get(4)?,
+                bounces: r.get(5)?,
+                attachments: r.get(6)?,
+                last_sync: r.get(7)?,
+                last_error: r.get(8)?,
+                updated_at: r.get(9)?,
+            })
+        },
+    )
+    .optional()
+    .map(Option::unwrap_or_default)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum View {
+    #[default]
+    All,
+    Unread,
+    Starred,
+    Codes,
+    Bounces,
+    Attachments,
+}
+
+/// Date filter, in local time.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum DateRange {
+    #[default]
+    Any,
+    Today,
+    Yesterday,
+    /// Today and the six days before it.
+    Last7,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Sort {
+    #[default]
+    Newest,
+    Oldest,
+    SenderAz,
+    UnreadFirst,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Query {
+    pub account: i64,
+    pub view: View,
+    /// Words match sender, subject and preview; also `from:`, `subject:`, `has:code`,
+    /// `has:attachment`, `is:unread`, `is:starred`. Everything is ANDed.
+    pub search: String,
+    pub unread: bool,
+    pub starred: bool,
+    pub has_attachment: bool,
+    pub hide_bounces: bool,
+    pub date: DateRange,
+    pub sort: Sort,
+}
+
+/// A message in a list: no body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub id: i64,
+    pub from_name: String,
+    pub from_addr: String,
+    pub subject: String,
+    pub preview: String,
+    pub ts: i64,
+    pub read: bool,
+    pub starred: bool,
+    pub is_bounce: bool,
+    pub code: Option<String>,
+    pub has_attachment: bool,
+}
+
+fn like(s: &str) -> String {
+    format!("%{}%", s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
+}
+
+/// The messages matching `q`, and how many undeleted messages the account has in all.
+pub fn query(conn: &Connection, q: &Query) -> Result<(Vec<Row>, usize)> {
+    let mut wh: Vec<String> = vec!["account_id = ?".into(), "deleted = 0".into()];
+    let mut args: Vec<Box<dyn ToSql>> = vec![Box::new(q.account)];
+    wh.push(
+        match q.view {
+            View::All => "1",
+            View::Unread => "read = 0",
+            View::Starred => "starred = 1",
+            View::Codes => "code IS NOT NULL",
+            View::Bounces => "is_bounce = 1",
+            View::Attachments => "has_attachment = 1",
+        }
+        .into(),
+    );
+    for (on, cond) in [(q.unread, "read = 0"), (q.starred, "starred = 1"), (q.has_attachment, "has_attachment = 1"), (q.hide_bounces, "is_bounce = 0")] {
+        if on {
+            wh.push(cond.into());
+        }
+    }
+    const DAY: &str = "unixepoch('now', 'localtime', 'start of day', 'utc')";
+    match q.date {
+        DateRange::Any => {}
+        DateRange::Today => wh.push(format!("ts >= {DAY}")),
+        DateRange::Yesterday => wh.push(format!("ts >= unixepoch('now', 'localtime', 'start of day', '-1 day', 'utc') AND ts < {DAY}")),
+        DateRange::Last7 => wh.push("ts >= unixepoch('now', 'localtime', 'start of day', '-6 days', 'utc')".into()),
+    }
+    for word in q.search.split_whitespace() {
+        let lower = word.to_lowercase();
+        let (cond, arg) = match lower.split_once(':') {
+            Some(("from", v)) if !v.is_empty() => ("(from_name LIKE ? ESCAPE '\\' OR from_addr LIKE ? ESCAPE '\\')", Some(v)),
+            Some(("subject", v)) if !v.is_empty() => ("subject LIKE ? ESCAPE '\\'", Some(v)),
+            Some(("has", "code")) => ("code IS NOT NULL", None),
+            Some(("has", "attachment")) => ("has_attachment = 1", None),
+            Some(("is", "unread")) => ("read = 0", None),
+            Some(("is", "starred")) => ("starred = 1", None),
+            _ => ("search_text LIKE ? ESCAPE '\\'", Some(lower.as_str())),
+        };
+        for _ in 0..cond.matches('?').count() {
+            args.push(Box::new(like(arg.unwrap_or_default())));
+        }
+        wh.push(cond.into());
+    }
+    let order = match q.sort {
+        Sort::Newest => "ts DESC, id DESC",
+        Sort::Oldest => "ts ASC, id ASC",
+        Sort::SenderAz => "lower(coalesce(nullif(from_name, ''), from_addr)) ASC, ts DESC",
+        Sort::UnreadFirst => "read ASC, ts DESC, id DESC",
+    };
+    let sql = format!(
+        "SELECT id, from_name, from_addr, subject, preview, ts, read, starred, is_bounce, code, has_attachment
+         FROM messages WHERE {} ORDER BY {order}",
+        wh.join(" AND ")
+    );
+    let mut st = conn.prepare(&sql)?;
+    let rows = st
+        .query_map(rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())), |r| {
+            Ok(Row {
+                id: r.get(0)?,
+                from_name: r.get(1)?,
+                from_addr: r.get(2)?,
+                subject: r.get(3)?,
+                preview: r.get(4)?,
+                ts: r.get(5)?,
+                read: r.get(6)?,
+                starred: r.get(7)?,
+                is_bounce: r.get(8)?,
+                code: r.get(9)?,
+                has_attachment: r.get(10)?,
+            })
+        })?
+        .collect::<Result<Vec<_>>>()?;
+    let total: i64 = conn.query_row("SELECT count(*) FROM messages WHERE account_id = ?1 AND deleted = 0", [q.account], |r| r.get(0))?;
+    Ok((rows, total as usize))
+}
+
+/// Everything about one message, with its body and source read from the `.eml` on demand.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Detail {
+    pub row: Row,
+    pub account_id: i64,
+    pub uid: String,
+    pub path: PathBuf,
+    pub message_id: String,
+    pub to_addr: String,
+    pub deleted: bool,
+    pub bounce_recipient: Option<String>,
+    pub bounce_reason: Option<String>,
+    pub code_expires_at: Option<i64>,
+    /// Plain-text body (HTML-only mail converted). The preview when the file is missing.
+    pub body: String,
+    /// The raw message source, empty when the file is missing.
+    pub raw: String,
+    pub file_missing: bool,
+}
+
+pub fn message(conn: &Connection, id: i64) -> Result<Option<Detail>> {
+    let found = conn
+        .query_row(
+            "SELECT id, from_name, from_addr, subject, preview, ts, read, starred, is_bounce, code, has_attachment,
+                    account_id, uid, path, message_id, to_addr, deleted, bounce_recipient, bounce_reason, code_expires_at
+             FROM messages WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(Detail {
+                    row: Row {
+                        id: r.get(0)?,
+                        from_name: r.get(1)?,
+                        from_addr: r.get(2)?,
+                        subject: r.get(3)?,
+                        preview: r.get(4)?,
+                        ts: r.get(5)?,
+                        read: r.get(6)?,
+                        starred: r.get(7)?,
+                        is_bounce: r.get(8)?,
+                        code: r.get(9)?,
+                        has_attachment: r.get(10)?,
+                    },
+                    account_id: r.get(11)?,
+                    uid: r.get(12)?,
+                    path: PathBuf::from(r.get::<_, String>(13)?),
+                    message_id: r.get(14)?,
+                    to_addr: r.get(15)?,
+                    deleted: r.get(16)?,
+                    bounce_recipient: r.get(17)?,
+                    bounce_reason: r.get(18)?,
+                    code_expires_at: r.get(19)?,
+                    body: String::new(),
+                    raw: String::new(),
+                    file_missing: false,
+                })
+            },
+        )
+        .optional()?;
+    Ok(found.map(|mut d| {
+        match std::fs::read(&d.path) {
+            Ok(raw) => {
+                d.body = crate::summarize(&raw).body;
+                d.raw = String::from_utf8_lossy(&raw).into_owned();
+            }
+            Err(_) => {
+                d.body = d.row.preview.clone();
+                d.file_missing = true;
+            }
+        }
+        d
+    }))
+}
+
+/// The `n` most frequent senders of undeleted mail: (name, address, count).
+pub fn top_senders(conn: &Connection, account: i64, n: usize) -> Result<Vec<(String, String, i64)>> {
+    let mut st = conn.prepare(
+        "SELECT max(from_name), from_addr, count(*) AS c FROM messages
+         WHERE account_id = ?1 AND deleted = 0 AND from_addr <> ''
+         GROUP BY lower(from_addr) ORDER BY c DESC, from_addr ASC LIMIT ?2",
+    )?;
+    st.query_map(params![account, n as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
+}
+
+pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()
+}
+
+pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute("INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])?;
+    Ok(())
+}
+
+/// Seconds to add to a UTC time to get local time, as of now.
+pub fn utc_offset(conn: &Connection) -> Result<i64> {
+    conn.query_row("SELECT unixepoch('now', 'localtime') - unixepoch('now')", [], |r| r.get(0))
+}

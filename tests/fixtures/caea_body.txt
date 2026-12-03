@@ -1,0 +1,19 @@
+CAEA のお申し込み画面で、
+メールアドレスの確認を受け付けました。
+
+認証コード: 502150
+
+お申し込み画面にこのコードを
+入力してください。
+有効期限は10分です。
+
+お心当たりがない場合は、
+このメールを破棄してください。
+
+You asked to confirm your email
+on the CAEA application page.
+
+Verification code: 502150
+
+Enter this code on the application page.
+It is valid for 10 minutes.

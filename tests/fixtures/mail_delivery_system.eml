@@ -1,0 +1,10 @@
+From: "Mail Delivery System" <noreply@mx.example.net>
+To: lei@example.net
+Subject: Delivery Status Notification (Failure)
+Date: Tue, 1 Dec 2026 08:12:00 +0000
+Message-ID: <mds-1@mx.example.net>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Your message could not be delivered.
+Please try again later or contact the recipient another way.
