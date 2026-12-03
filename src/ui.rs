@@ -20,11 +20,14 @@ pub struct AccountView {
     pub fetching: bool,
     pub status: String,
     pub error: Option<String>,
+    /// The account's sign-in changed during a fetch: fetch again when it ends, with this
+    /// password (`None` reads the Keychain).
+    refetch: Option<Option<String>>,
 }
 
 impl AccountView {
     fn new(cfg: Account, stats: Stats) -> Self {
-        AccountView { cfg, stats, fetching: false, status: "Up to date".into(), error: None }
+        AccountView { cfg, stats, fetching: false, status: "Up to date".into(), error: None, refetch: None }
     }
 }
 
@@ -561,7 +564,7 @@ impl State {
         self.accounts = list
             .into_iter()
             .map(|(cfg, stats)| match old.iter().find(|o| o.cfg.id == cfg.id) {
-                Some(o) => AccountView { cfg, stats, fetching: o.fetching, status: o.status.clone(), error: o.error.clone() },
+                Some(o) => AccountView { cfg, stats, fetching: o.fetching, status: o.status.clone(), error: o.error.clone(), refetch: o.refetch.clone() },
                 None => AccountView::new(cfg, stats),
             })
             .collect();
@@ -917,6 +920,27 @@ impl State {
                 a.error = Some(e);
             }
         }
+        // Settings saved during that fetch: fetch again with them.
+        if let Some(password) = a.refetch.take()
+            && let Some(i) = self.accounts.iter().position(|a| a.cfg.id == id)
+        {
+            self.accounts[i].error = None;
+            self.start_fetch(i, password);
+        }
+    }
+
+    /// Fetches account `id` now, or right after the fetch already running ends.
+    fn request_fetch(&mut self, id: i64, password: Option<String>) {
+        let Some(i) = self.accounts.iter().position(|a| a.cfg.id == id) else { return };
+        let a = &mut self.accounts[i];
+        if a.fetching {
+            // Keep a new password asked for earlier when this request has none.
+            let earlier = a.refetch.take().flatten();
+            a.refetch = Some(password.or(earlier));
+            return;
+        }
+        a.error = None;
+        self.start_fetch(i, password);
     }
 
     fn fetch_selected(&mut self) {
@@ -1191,55 +1215,61 @@ impl State {
             }
         };
         let password = Some(e.password.text.to_string()).filter(|p| !p.is_empty());
+        // The row first: if that fails nothing has changed, not even the Keychain.
+        let saved = self.db.as_ref().ok_or_else(|| "The mail database is not open.".to_string()).and_then(|conn| {
+            db::update_account(conn, &cfg).map_err(|e| format!("Could not save the account: {e}"))
+        });
+        if let Err(msg) = saved {
+            if let Some(e) = &mut self.edit {
+                e.error = Some(msg);
+            }
+            return;
+        }
+        let refetch = password.is_some() || (&old.host, old.port, &old.username) != (&cfg.host, cfg.port, &cfg.username);
+        self.reload_accounts();
         // A scene never writes to the Keychain; without a new password there is nothing to write.
         let Some(pw) = password.clone().filter(|_| !self.scene) else {
-            return self.finish_edit(cfg, password, Ok(()));
+            return self.finish_edit(cfg.id, refetch, password, Ok(()));
         };
         // Headless, the credential store is in memory, so saving inline is fine.
         let h = match &self.handle {
             Some(h) if !rune::is_headless() => h.clone(),
             _ => {
                 let res = save_password(&cfg, &pw);
-                return self.finish_edit(cfg, password, res);
+                return self.finish_edit(cfg.id, refetch, password, res);
             }
         };
         if let Some(e) = &mut self.edit {
             e.saving = true;
             e.error = Some("Saving password…".into());
         }
+        let id = cfg.id;
         let spawned = rune::task::spawn("save-password", move || {
             let res = save_password(&cfg, &pw);
-            h.update(move |s, _| s.finish_edit(cfg, password, res));
+            h.update(move |s, _| s.finish_edit(id, refetch, password, res));
         });
         if let Err(err) = spawned
             && let Some(e) = &mut self.edit
         {
             e.saving = false;
-            e.error = Some(format!("Could not save password: {err}"));
+            e.error = Some(format!("Settings saved, but the new password was not: {err}"));
         }
     }
 
-    /// Writes the edited account, leaves edit mode and, when the incoming sign-in changed,
-    /// fetches again.
-    fn finish_edit(&mut self, cfg: Account, password: Option<String>, res: Result<(), String>) {
-        let saved = res.and_then(|()| {
-            let conn = self.db.as_ref().ok_or("The mail database is not open.")?;
-            db::update_account(conn, &cfg).map_err(|e| format!("Could not save the account: {e}"))
-        });
-        if let Err(msg) = saved {
+    /// The account row is saved; `res` is the new password's Keychain write (Ok when there was
+    /// none). On success leaves edit mode and, when the incoming sign-in changed, fetches again
+    /// (after any fetch already running). A failed password write stays in the form to retry.
+    fn finish_edit(&mut self, id: i64, refetch: bool, password: Option<String>, res: Result<(), String>) {
+        if let Err(msg) = res {
             if let Some(e) = &mut self.edit {
                 e.saving = false;
-                e.error = Some(msg);
+                e.error = Some(format!("Settings saved, but the new password was not: {msg}"));
             }
             return;
         }
-        let old = self.accounts.iter().find(|a| a.cfg.id == cfg.id).map(|a| a.cfg.clone());
-        let refetch = password.is_some() || old.is_none_or(|o| (o.host, o.port, o.username) != (cfg.host.clone(), cfg.port, cfg.username.clone()));
         self.edit = None;
-        self.reload_accounts();
-        if refetch && let Some(i) = self.accounts.iter().position(|a| a.cfg.id == cfg.id) {
-            self.accounts[i].error = None;
-            self.start_fetch(i, password);
+        if refetch {
+            self.request_fetch(id, password);
         }
     }
 
@@ -1977,6 +2007,37 @@ mod tests {
         assert_eq!((after.service.as_str(), after.protocol), (before.service.as_str(), before.protocol));
         assert_eq!(db::accounts(s.db.as_ref().unwrap()).unwrap()[0], *after);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_sign_in_change_during_a_fetch_fetches_again_when_it_ends() {
+        let (mut s, _) = offline_state("edit-refetch");
+        let id = s.accounts[0].cfg.id;
+        // The startup fetch is still running when the user fixes the host and password.
+        s.accounts[0].fetching = true;
+        s.show_settings = true;
+        s.start_edit();
+        let e = s.edit.as_mut().unwrap();
+        e.host = TextEdit::new("imap.fixed.example");
+        e.password = TextEdit::new("new pw");
+        s.save_edit(None);
+        assert!(s.edit.is_none());
+        assert_eq!(s.accounts[0].refetch, Some(Some("new pw".into())), "queued with the new password");
+        assert_eq!(s.accounts[0].cfg.host, "imap.fixed.example", "the queued fetch reads the saved settings");
+        // A later name-only edit queues nothing and keeps the queued password.
+        s.start_edit();
+        s.edit.as_mut().unwrap().name = TextEdit::new("Renamed");
+        s.save_edit(None);
+        assert_eq!(s.accounts[0].refetch, Some(Some("new pw".into())));
+        // The running fetch fails (old settings); the queued fetch starts and clears its error.
+        s.fetch_done(id, Err("Cannot connect to imap.example.net:993".into()));
+        assert_eq!(s.accounts[0].refetch, None, "taken by the new fetch");
+        assert_eq!(s.accounts[0].error, None);
+        // With no fetch running, nothing is queued (it starts at once).
+        s.start_edit();
+        s.edit.as_mut().unwrap().port = TextEdit::new("143");
+        s.save_edit(None);
+        assert_eq!(s.accounts[0].refetch, None);
     }
 
     #[test]

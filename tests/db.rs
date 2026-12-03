@@ -562,7 +562,9 @@ fn outgoing_settings_are_saved_and_updated() {
     let id = db::insert_account(&conn, &account("me@example.com", Protocol::Imap, &s.0)).unwrap();
     let a = &db::accounts(&conn).unwrap()[0];
     assert_eq!((a.smtp_host.as_str(), a.smtp_port, a.smtp_security), ("smtp.example.com", 465, Security::Tls));
-    db::update_smtp(&conn, id, "mail.example.com", 587, Security::StartTls).unwrap();
+    let edited = Account { smtp_host: "mail.example.com".into(), smtp_port: 587, smtp_security: Security::StartTls, ..db::accounts(&conn).unwrap()[0].clone() };
+    assert_eq!(edited.id, id);
+    db::update_account(&conn, &edited).unwrap();
     let a = &db::accounts(&conn).unwrap()[0];
     assert_eq!((a.smtp_host.as_str(), a.smtp_port, a.smtp_security), ("mail.example.com", 587, Security::StartTls));
 }

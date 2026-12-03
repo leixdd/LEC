@@ -243,15 +243,6 @@ pub fn update_account(conn: &Connection, a: &Account) -> Result<()> {
     Ok(())
 }
 
-/// Changes an account's outgoing server. The password stays where it is.
-pub fn update_smtp(conn: &Connection, account: i64, host: &str, port: u16, security: Security) -> Result<()> {
-    conn.execute(
-        "UPDATE accounts SET smtp_host = ?2, smtp_port = ?3, smtp_security = ?4 WHERE id = ?1",
-        params![account, host, port, security.as_str()],
-    )?;
-    Ok(())
-}
-
 /// An account as `accounts.json` stored it.
 #[derive(Deserialize)]
 struct JsonAccount {
