@@ -139,7 +139,11 @@ impl Prefs {
     pub fn load(conn: &Connection) -> db::Result<Prefs> {
         let mut p = Prefs::default();
         let get = |k: &str| db::get_setting(conn, k);
-        let flag = |v: Option<String>, d: bool| v.map_or(d, |v| v == "1");
+        let flag = |v: Option<String>, d: bool| match v.as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => d,
+        };
         if let Some(v) = get("view")?.and_then(|v| from_id(&VIEWS, &v)) {
             p.view = v;
         }
@@ -240,6 +244,16 @@ pub fn fmt_clock(ts: i64, offset: i64) -> String {
     format!("{:02}:{:02}", d.hour, d.minute)
 }
 
+/// The local day number of `ts` (days since 1970-01-01 in local time).
+pub fn local_day(ts: i64, offset: i64) -> i64 {
+    (ts + offset).div_euclid(86_400)
+}
+
+/// Seconds from `ts` to the next local midnight (1..=86400).
+pub fn secs_to_midnight(ts: i64, offset: i64) -> i64 {
+    86_400 - (ts + offset).rem_euclid(86_400)
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
@@ -284,6 +298,12 @@ pub struct State {
     show_settings: bool,
     /// The narrow layout's sidebar drawer is open.
     drawer: bool,
+    /// The local day the list's row times were drawn on; a new day bumps `version`.
+    day: i64,
+    /// The UTC hour `utc_offset` was last read in; it is re-read each hour for DST changes.
+    offset_hour: i64,
+    /// The last view was the narrow layout, where the drawer can be shown.
+    narrow: std::cell::Cell<bool>,
     /// Seconds to add to a UTC time for local time.
     utc_offset: i64,
     /// Debounce counters for the stats job, per account.
@@ -336,6 +356,9 @@ impl State {
             show_source: false,
             show_settings: false,
             drawer: false,
+            day: 0,
+            offset_hour: 0,
+            narrow: std::cell::Cell::new(false),
             utc_offset: 0,
             stats_gen: HashMap::new(),
             scene: false,
@@ -365,6 +388,11 @@ impl State {
 
     fn report<T>(&mut self, r: db::Result<T>) -> Option<T> {
         r.map_err(|e| self.notice = Some(format!("Database error: {e}"))).ok()
+    }
+
+    /// The drawer is open and drawn (only the narrow layout draws it).
+    fn drawer_shown(&self) -> bool {
+        self.drawer && self.narrow.get()
     }
 
     fn selected_id(&self) -> Option<i64> {
@@ -889,9 +917,32 @@ impl State {
 
 // ---------- Frame hooks ----------
 
-/// Debounces the search (150 ms) and times out the Undo bar (5 s) and "Copied ✓" (2 s).
+/// Debounces the search (150 ms), times out the Undo bar (5 s) and "Copied ✓" (2 s), and
+/// redraws the rows at local midnight so "HH:mm today" times don't go stale.
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    // A drawer left open when the window widened is closed, not shown again later.
+    if s.drawer && !s.narrow.get() {
+        s.drawer = false;
+        changed = true;
+    }
+    let wall = unix_now();
+    if wall.div_euclid(3600) != s.offset_hour {
+        s.offset_hour = wall.div_euclid(3600);
+        if let Some(offset) = s.db.as_ref().and_then(|c| db::utc_offset(c).ok()).filter(|&o| o != s.utc_offset) {
+            s.utc_offset = offset;
+            s.version += 1;
+            changed = true;
+        }
+    }
+    let today = local_day(wall, s.utc_offset);
+    if today != s.day {
+        s.day = today;
+        s.version += 1;
+        changed = true;
+    }
+    let next = secs_to_midnight(wall, s.utc_offset).min(3600 - wall.rem_euclid(3600));
+    tx.wake_after(Duration::from_secs(next as u64));
     if *s.search.text != *s.search_seen {
         s.search_seen = s.search.text.to_string();
         s.search_due = Some(now + 0.15);
@@ -934,7 +985,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus("search", true);
         return true;
     }
-    if tx.text_focused() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || s.form.open || s.show_source || s.show_settings {
+    if tx.text_focused() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || s.form.open || s.show_source || s.show_settings || s.drawer_shown() {
         return false;
     }
     match &ev.key {
@@ -963,7 +1014,7 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key != Key::Escape || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
         return false;
     }
-    if s.form.open || s.show_settings || s.show_source || s.drawer {
+    if s.form.open || s.show_settings || s.show_source || s.drawer_shown() {
         return false;
     }
     if !s.search.text.is_empty() || !s.applied_search.is_empty() {
@@ -1133,6 +1184,9 @@ const SCENES: &[Scene] = &[
     ("redesign", scene_redesign),
 ];
 
+/// Height of the app-drawn titlebar band, in points.
+const TITLEBAR: f32 = 32.0;
+
 /// The app, ready to `run()` or drive headless.
 pub fn app() -> App<State> {
     let spec = AppSpec {
@@ -1142,7 +1196,9 @@ pub fn app() -> App<State> {
         on_key: Some(on_key),
         ..AppSpec::new("Local Email Client", (1280.0, 800.0), init, view::view)
     };
-    let app = App::new(spec).on_key_capture(on_key_capture);
+    // The app draws a 32 pt titlebar band (see `Pal::band`): the traffic lights sit centred in
+    // it on macOS instead of over the account card, and the band drags the window.
+    let app = App::new(spec).on_key_capture(on_key_capture).titlebar(rune::Titlebar::new(TITLEBAR));
     let h = app.handle();
     app.on_ready(move |_| {
         let h2 = h.clone();
@@ -1216,6 +1272,27 @@ mod tests {
     }
 
     #[test]
+    fn drawer_counts_only_in_the_narrow_layout() {
+        let mut s = State::new(db::memory_location(), None);
+        s.drawer = true;
+        s.narrow.set(true);
+        assert!(s.drawer_shown());
+        s.narrow.set(false);
+        assert!(!s.drawer_shown(), "a drawer flag left from the narrow layout must not block keys");
+    }
+
+    #[test]
+    fn local_day_changes_at_local_midnight() {
+        let now = 1_796_292_000; // 2026-12-03 10:00 UTC
+        let jst = 9 * 3600; // 19:00 local
+        assert_eq!(secs_to_midnight(now, jst), 5 * 3600);
+        assert_eq!(local_day(now + 5 * 3600 - 1, jst), local_day(now, jst));
+        assert_eq!(local_day(now + 5 * 3600, jst), local_day(now, jst) + 1);
+        assert_eq!(secs_to_midnight(now + 5 * 3600, jst), 86_400);
+        assert_eq!(local_day(now, 0), local_day(now, jst));
+    }
+
+    #[test]
     fn prefs_round_trip_through_settings() {
         let conn = db::open(&db::memory_location()).unwrap();
         assert_eq!(Prefs::load(&conn).unwrap(), Prefs::default());
@@ -1237,6 +1314,12 @@ mod tests {
         db::set_setting(&conn, "accent", "blue").unwrap();
         let back = Prefs::load(&conn).unwrap();
         assert_eq!((back.view, back.accent.as_str()), (View::All, DEFAULT_ACCENT));
+        // A corrupt grouping value keeps the default (on), not off.
+        db::set_setting(&conn, "group_bounces", "yes").unwrap();
+        db::set_setting(&conn, "filter_unread", "").unwrap();
+        let back = Prefs::load(&conn).unwrap();
+        assert!(back.group_bounces);
+        assert!(!back.unread);
     }
 
     #[test]
