@@ -562,7 +562,9 @@ fn outgoing_settings_are_saved_and_updated() {
     let id = db::insert_account(&conn, &account("me@example.com", Protocol::Imap, &s.0)).unwrap();
     let a = &db::accounts(&conn).unwrap()[0];
     assert_eq!((a.smtp_host.as_str(), a.smtp_port, a.smtp_security), ("smtp.example.com", 465, Security::Tls));
-    db::update_smtp(&conn, id, "mail.example.com", 587, Security::StartTls).unwrap();
+    let edited = Account { smtp_host: "mail.example.com".into(), smtp_port: 587, smtp_security: Security::StartTls, ..db::accounts(&conn).unwrap()[0].clone() };
+    assert_eq!(edited.id, id);
+    db::update_account(&conn, &edited).unwrap();
     let a = &db::accounts(&conn).unwrap()[0];
     assert_eq!((a.smtp_host.as_str(), a.smtp_port, a.smtp_security), ("mail.example.com", 587, Security::StartTls));
 }
@@ -581,4 +583,78 @@ fn imported_json_accounts_get_outgoing_defaults() {
     db::import_accounts_json(&conn, &json).unwrap();
     let hosts: Vec<_> = db::accounts(&conn).unwrap().into_iter().map(|a| (a.smtp_host, a.smtp_port)).collect();
     assert_eq!(hosts, [("smtp.gmail.com".to_string(), 465), ("smtp.x.com".to_string(), 465)]);
+}
+
+// ---------- Editing an account ----------
+
+#[test]
+fn an_edited_account_keeps_its_id_protocol_and_keychain_service() {
+    let s = Scratch::new("edit-account");
+    let conn = s.db();
+    let a = account("me@example.com", Protocol::Imap, &s.0.join("a"));
+    let id = db::insert_account(&conn, &a).unwrap();
+    db::insert_account(&conn, &account("other@example.com", Protocol::Imap, &s.0.join("b"))).unwrap();
+    let edited = Account {
+        id,
+        name: "Renamed".into(),
+        email: "new@example.com".into(),
+        host: "imap2.example.com".into(),
+        port: 143,
+        username: "new-user".into(),
+        folder: s.0.join("c"),
+        smtp_host: "smtp2.example.com".into(),
+        smtp_port: 587,
+        smtp_security: Security::StartTls,
+        // Ignored: protocol and service are never updated.
+        protocol: Protocol::Pop3,
+        service: "something else".into(),
+    };
+    db::update_account(&conn, &edited).unwrap();
+    let back = db::accounts(&conn).unwrap().into_iter().find(|x| x.id == id).unwrap();
+    assert_eq!(back, Account { protocol: Protocol::Imap, service: a.service.clone(), ..edited.clone() });
+    // Email + protocol stays unique (ignoring case) across accounts.
+    let clash = Account { email: "OTHER@example.com".into(), ..back.clone() };
+    let err = db::update_account(&conn, &clash).unwrap_err();
+    assert!(matches!(err, rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::ConstraintViolation));
+    assert_eq!(db::accounts(&conn).unwrap().into_iter().find(|x| x.id == id).unwrap(), back, "a failed update changes nothing");
+}
+
+#[test]
+fn moving_the_download_folder_never_duplicates_or_redownloads() {
+    let s = Scratch::new("edit-folder");
+    let conn = s.db();
+    let old = s.0.join("old");
+    let mut a = account("me@example.com", Protocol::Imap, &old);
+    a.id = db::insert_account(&conn, &a).unwrap();
+    let mail = |n: u32| eml(&format!("m{n}@x"), "A <a@example.com>", &format!("Mail {n}"), "Thu, 03 Dec 2026 10:00:00 +0000", "x");
+    for n in 1..=2 {
+        let path = save_eml(&old, &n.to_string(), &mail(n)).unwrap();
+        db::insert_message(&conn, a.id, &n.to_string(), &path, &mail(n)).unwrap();
+    }
+    // The user moves to a new folder and copies the old files there too.
+    let new = s.0.join("new");
+    a.folder = new.clone();
+    db::update_account(&conn, &a).unwrap();
+    for n in 1..=2 {
+        save_eml(&new, &n.to_string(), &mail(n)).unwrap();
+    }
+    // Reconcile skips the copies (their ids have rows) and keeps the rows on the old files.
+    assert_eq!(db::reconcile(&conn, &a).unwrap(), 0);
+    let q = Query { account: a.id, ..Query::default() };
+    assert_eq!(db::query(&conn, &q).unwrap().1, 2, "no duplicates");
+    let (rows, _) = db::query(&conn, &q).unwrap();
+    for r in &rows {
+        let d = db::message(&conn, r.id).unwrap().unwrap();
+        assert!(d.path.starts_with(&old) && !d.file_missing, "{}", d.path.display());
+    }
+    // The fetch skip: every server id already has a row, so nothing is downloaded again,
+    // even where the new folder has no file.
+    std::fs::remove_file(new.join("2.eml")).unwrap();
+    assert!(db::has_uid(&conn, a.id, "2").unwrap() && !is_downloaded(&new, "2"));
+    // A new message lands in the new folder.
+    let path = save_eml(&new, "3", &mail(3)).unwrap();
+    assert!(db::insert_message(&conn, a.id, "3", &path, &mail(3)).unwrap());
+    assert_eq!(db::reconcile(&conn, &a).unwrap(), 0);
+    assert_eq!(db::query(&conn, &q).unwrap().1, 3);
+    assert!(old.join("1.eml").is_file() && old.join("2.eml").is_file(), "old files are left alone");
 }

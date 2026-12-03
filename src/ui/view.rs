@@ -3,7 +3,7 @@
 use rune::tok::{Family, TextStyle};
 use rune::{Color, Cx, El, FileDialogOptions, GrowthSpec, ScrollSpec, TextEdit, col, el, row, text, text_input};
 
-use super::{DATES, Item, Provider, SECTIONS, SORTS, Section, SmtpEdit, State, VIEWS, fmt_clock, fmt_full_time, fmt_list_time, label_of, unix_now};
+use super::{DATES, Item, Provider, SECTIONS, SORTS, Section, State, VIEWS, fmt_clock, fmt_full_time, fmt_list_time, label_of, unix_now};
 use crate::Security;
 use crate::db::View;
 
@@ -499,24 +499,104 @@ fn panel(p: &Pal, key: &str, title: &str, w: f32, close_key: &str, close: fn(&mu
         .child(row().w_full().gap(8.0).child(p.t(title, HEAD).grow(1.0)).child(close_button(p, close_key, close)))
 }
 
-fn settings_dialog(s: &State, p: &Pal) -> Option<El> {
+/// `win_h` is the window height, which bounds the dialog.
+fn settings_dialog(s: &State, p: &Pal, win_h: f32) -> Option<El> {
     let a = s.account()?;
-    let close: fn(&mut State) = |s| s.show_settings = false;
     let st = &a.stats;
     let error = a.error.as_ref().or(st.last_error.as_ref());
-    Some(panel(p, "account-settings-dialog", "Account settings", 460.0, "btn-settings-close", close)
+    // Escape and a click outside cancel an edit first; ✕ closes.
+    let mut body = col().w_full().gap(12.0)
         .child(p.m("STATS", SECTION))
         .child(p.stat("stat-total", "Total", st.server_total.map_or("—".into(), |n| n.to_string()), None))
         .child(p.stat("stat-downloaded", "Downloaded", st.downloaded.to_string(), None))
         .child(p.stat("stat-last-sync", "Last sync", st.last_sync.map_or("Never".into(), |t| fmt_full_time(t, s.utc_offset)), None))
-        .child(p.stat("stat-status", "Status", error.map_or_else(|| a.status.clone(), |e| format!("Error: {e}")), error.map(|_| p.error)))
+        .child(p.stat("stat-status", "Status", error.map_or_else(|| a.status.clone(), |e| format!("Error: {e}")), error.map(|_| p.error)));
+    let Some(e) = &s.edit else {
+        body = body
+            .child(row().w_full().gap(8.0).child(p.m("DETAILS", SECTION).grow(1.0))
+                .child(p.button("btn-account-edit", "Edit", false).on_press(|s: &mut State| s.start_edit())))
+            .child(p.stat("detail-name", "Name", a.cfg.name.clone(), None))
+            .child(p.stat("detail-email", "Email", a.cfg.email.clone(), None))
+            .child(p.stat("detail-protocol", "Protocol", a.cfg.protocol.name().into(), None))
+            .child(p.stat("detail-server", "Server", format!("{}:{}", a.cfg.host, a.cfg.port), None))
+            .child(p.stat("detail-smtp", "Outgoing", format!("{}:{} ({})", a.cfg.smtp_host, a.cfg.smtp_port, a.cfg.smtp_security.label()), None))
+            .child(p.stat("detail-username", "Username", a.cfg.username.clone(), None))
+            .child(p.stat("detail-folder", "Folder", a.cfg.folder.display().to_string(), None));
+        return Some(settings_panel(p, body, None, win_h));
+    };
+    use super::edit_field as f;
+    body = body
         .child(p.m("DETAILS", SECTION))
-        .child(p.stat("detail-email", "Email", a.cfg.email.clone(), None))
-        .child(p.stat("detail-protocol", "Protocol", a.cfg.protocol.name().into(), None))
-        .child(p.stat("detail-server", "Server", format!("{}:{}", a.cfg.host, a.cfg.port), None))
-        .child(p.stat("detail-smtp", "Outgoing", format!("{}:{} ({})", a.cfg.smtp_host, a.cfg.smtp_port, a.cfg.smtp_security.label()), None))
-        .child(p.stat("detail-username", "Username", a.cfg.username.clone(), None))
-        .child(p.stat("detail-folder", "Folder", a.cfg.folder.display().to_string(), None)))
+        .child(p.field("acct-name", "Display name", &e.name, |s| f(s, |e| &mut e.name)))
+        .child(p.field("acct-email", "Email", &e.email, |s| f(s, |e| &mut e.email)))
+        .child(p.stat("detail-protocol", "Protocol", format!("{} (cannot be changed)", a.cfg.protocol.name()), None));
+    if e.google {
+        body = body
+            .child(p.stat("detail-server", "Server", format!("{}:{}", a.cfg.host, a.cfg.port), None))
+            .child(p.stat("detail-smtp", "Outgoing", format!("{}:465 (SSL/TLS)", crate::GMAIL_SMTP), None));
+    } else {
+        body = body
+            .child(p.field("acct-username", "Username (defaults to the email)", &e.username, |s| f(s, |e| &mut e.username)))
+            .child(p.m("INCOMING MAIL", SECTION))
+            .child(row().w_full().gap(6.0)
+                .child(col().grow(1.0).child(p.field("acct-host", "Server", &e.host, |s| f(s, |e| &mut e.host))))
+                .child(col().w(80.0).child(p.field("acct-port", "Port", &e.port, |s| f(s, |e| &mut e.port)))))
+            .child(p.m("OUTGOING MAIL (SMTP)", SECTION))
+            .child(row().w_full().gap(6.0)
+                .child(col().grow(1.0).child(p.field("acct-smtp-host", "Server", &e.smtp_host, |s| f(s, |e| &mut e.smtp_host))))
+                .child(col().w(80.0).child(p.field("acct-smtp-port", "Port", &e.smtp_port, |s| f(s, |e| &mut e.smtp_port)))))
+            .child(security_picker(p, "acct-smtp-security", e.smtp_security, |s, sec| s.set_edit_security(sec)));
+    }
+    let pw_label = if e.google { "New app password" } else { "New password" };
+    body = body
+        .child(col().w_full().gap(3.0).child(p.m(format!("{pw_label} (leave blank to keep the saved one)"), SMALL))
+            .child(text_input(&e.password, BODY).secure().key("acct-password").label(pw_label).placeholder("Unchanged", p.muted)
+                .color(p.text).w_full().h(32.0).px(8.0).radius(6.0).fill(p.bg).border(1.0, p.line)
+                .on_edit(|s: &mut State| f(s, |e| &mut e.password))))
+        .child(col().w_full().gap(3.0).child(p.m("Download folder", SMALL))
+            .child(p.button("acct-folder", &e.folder.display().to_string(), false).w_full().on_press_tx(|_: &mut State, tx| {
+                let opts = FileDialogOptions { title: "Download folder".into(), ..Default::default() };
+                tx.open_folder(opts, |s: &mut State, r, _| match (r, s.edit.as_mut()) {
+                    (Ok(Some(p)), Some(e)) => e.folder = p,
+                    (Err(err), Some(e)) => e.error = Some(format!("Folder dialog failed: {err}")),
+                    _ => {}
+                });
+            }))
+            .child(p.m("New mail goes here. Mail already downloaded stays where it is.", SMALL).key("acct-folder-hint").wrap()));
+    // The error and the buttons stay below the scrolling body, always in view.
+    let mut footer = col().key("account-settings-footer").w_full().gap(8.0);
+    if let Some(err) = &e.error {
+        footer = footer.child(text(err.clone()).key("acct-error").role("alert").font(BODY).color(if e.saving { p.muted } else { p.error }).max_lines(3));
+    }
+    let save = p.button("btn-account-save", if e.saving { "Saving…" } else { "Save" }, !e.saving).px(18.0);
+    footer = footer.child(row().w_full().gap(8.0).child(el().grow(1.0))
+        .child(p.button("btn-account-cancel", "Cancel", false).disabled(e.saving).on_press(|s: &mut State| s.cancel_edit()))
+        .child(if e.saving { save.disabled(true) } else { save.on_press_tx(|s: &mut State, tx| s.save_edit(Some(tx))) }));
+    Some(settings_panel(p, body, Some(footer), win_h))
+}
+
+/// Most of the window height the Account settings body may take before it scrolls: the
+/// window less the modal's padding (16 × 2), the panel's (20 × 2), its header (32) and the gap
+/// below it (12), the footer when there is one (up to 3 error lines, the buttons and gaps:
+/// 120), and a margin (24).
+fn settings_body_max(win_h: f32, footer: bool) -> f32 {
+    (win_h - 32.0 - 40.0 - 32.0 - 12.0 - if footer { 120.0 } else { 0.0 } - 24.0).max(120.0)
+}
+
+/// The Account settings panel: a header, `body`, then `footer`. The body's viewport has no
+/// `.grow()` (a grown viewport in this unbounded panel would get 0 pt): it takes its content's
+/// height, up to [`settings_body_max`], and scrolls beyond that.
+fn settings_panel(p: &Pal, body: El, footer: Option<El>, win_h: f32) -> El {
+    let max = settings_body_max(win_h, footer.is_some());
+    let mut panel = col().key("account-settings-dialog").role("dialog").label("Account settings").w(480.0).padding(20.0).gap(12.0).radius(12.0)
+        .fill(p.side).border(1.0, p.line)
+        .modal(true, |s: &mut State| s.dismiss_settings())
+        .child(row().w_full().gap(8.0).child(p.t("Account settings", HEAD).grow(1.0)).child(close_button(p, "btn-settings-close", |s| s.close_settings())))
+        .child(col().key("account-settings-body").w_full().max_h(max).scroll(ScrollSpec { stick_bottom: false }).child(body));
+    if let Some(f) = footer {
+        panel = panel.child(f);
+    }
+    panel
 }
 
 fn source_dialog(s: &State, p: &Pal) -> Option<El> {
@@ -646,41 +726,24 @@ fn security_picker(p: &Pal, key: &str, on: Security, pick: impl Fn(&mut State, S
     group
 }
 
-/// Settings › Accounts: each account's outgoing server, editable.
+/// Settings › Accounts: each account's servers, with Edit… opening its Account settings.
 fn accounts_page(s: &State, p: &Pal) -> El {
     let mut page = col().key("settings-accounts").w_full().padding(20.0).gap(14.0).child(p.t("Accounts", HEAD))
         .child(p.m("Outgoing mail signs in with the same username and password as incoming mail.", SMALL).wrap());
-    if s.smtp_edits.is_empty() {
+    if s.accounts.is_empty() {
         return page.child(p.m("No accounts yet.", BODY).key("accounts-empty"));
     }
-    for (i, e) in s.smtp_edits.iter().enumerate() {
-        let Some(a) = s.accounts.iter().find(|a| a.cfg.id == e.id) else { continue };
-        let id = e.id;
-        let input = |key: String, label: &str, edit: &TextEdit, pick: fn(&mut SmtpEdit) -> &mut TextEdit| {
-            col().w_full().gap(3.0).child(p.m(label, SMALL)).child(
-                text_input(edit, BODY).key(key).label(label.to_string()).placeholder(label, p.muted).color(p.text)
-                    .w_full().h(32.0).px(8.0).radius(6.0).fill(p.bg).border(1.0, p.line)
-                    .on_edit(rune::edit_access(move |s: &mut State| pick(&mut s.smtp_edits[i]))),
-            )
-        };
-        let mut card = col().key(format!("account-{id}")).role("group").label(format!("{} outgoing server", a.cfg.email)).w_full().padding(14.0).gap(8.0).radius(10.0)
+    for a in &s.accounts {
+        let c = &a.cfg;
+        let id = c.id;
+        page = page.child(row().key(format!("account-{id}")).role("group").label(format!("{} account", c.email)).w_full().padding(14.0).gap(10.0).radius(10.0)
             .fill(p.bg).border(1.0, p.line)
-            .child(row().w_full().gap(10.0)
-                .child(avatar(&a.cfg.name, 28.0, p.on_accent, p.accent))
-                .child(col().grow(1.0).min_w(0.0).child(p.t(&a.cfg.name, STRONG).truncate()).child(p.m(format!("{} · {}", a.cfg.email, a.cfg.protocol.name()), SMALL).truncate())))
-            .child(p.m("OUTGOING MAIL (SMTP)", SECTION))
-            .child(row().w_full().gap(6.0)
-                .child(col().grow(1.0).child(input(format!("smtp-host-{id}"), "Server", &e.host, |e| &mut e.host)))
-                .child(col().w(80.0).child(input(format!("smtp-port-{id}"), "Port", &e.port, |e| &mut e.port))))
-            .child(security_picker(p, &format!("smtp-security-{id}"), e.security, move |s, sec| s.set_smtp_security(i, sec)));
-        let mut actions = row().w_full().gap(8.0);
-        match &e.msg {
-            Some(Ok(m)) => actions = actions.child(p.m(m.clone(), SMALL).key(format!("smtp-msg-{id}")).grow(1.0).wrap()),
-            Some(Err(m)) => actions = actions.child(text(m.clone()).key(format!("smtp-msg-{id}")).font(SMALL).color(p.error).grow(1.0).wrap()),
-            None => actions = actions.child(el().grow(1.0)),
-        }
-        card = card.child(actions.child(p.button(&format!("btn-smtp-save-{id}"), "Save", true).on_press_tx(move |s: &mut State, tx| s.save_smtp(i, Some(tx)))));
-        page = page.child(card);
+            .child(avatar(&c.name, 28.0, p.on_accent, p.accent))
+            .child(col().grow(1.0).min_w(0.0).gap(2.0)
+                .child(p.t(&c.name, STRONG).truncate())
+                .child(p.m(format!("{} · {} {}:{}", c.email, c.protocol.name(), c.host, c.port), SMALL).truncate())
+                .child(p.m(format!("Outgoing {}:{} ({})", c.smtp_host, c.smtp_port, c.smtp_security.label()), SMALL).key(format!("account-smtp-{id}")).truncate()))
+            .child(p.button(&format!("btn-edit-account-{id}"), "Edit…", false).on_press(move |s: &mut State| s.edit_account(id))));
     }
     page
 }
@@ -811,7 +874,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if s.prefs_open {
         Some(prefs_dialog(s, &p))
     } else if s.show_settings {
-        settings_dialog(s, &p)
+        settings_dialog(s, &p, cx.window_size().1)
     } else if s.show_source {
         source_dialog(s, &p)
     } else {

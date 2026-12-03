@@ -20,11 +20,14 @@ pub struct AccountView {
     pub fetching: bool,
     pub status: String,
     pub error: Option<String>,
+    /// The account's sign-in changed during a fetch: fetch again when it ends, with this
+    /// password (`None` reads the Keychain).
+    refetch: Option<Option<String>>,
 }
 
 impl AccountView {
     fn new(cfg: Account, stats: Stats) -> Self {
-        AccountView { cfg, stats, fetching: false, status: "Up to date".into(), error: None }
+        AccountView { cfg, stats, fetching: false, status: "Up to date".into(), error: None, refetch: None }
     }
 }
 
@@ -106,14 +109,60 @@ impl Default for Compose {
     }
 }
 
-/// One account's outgoing server in Settings › Accounts, being edited.
-pub struct SmtpEdit {
+/// The Account settings dialog's DETAILS, being edited. Protocol and the Keychain service
+/// are not editable.
+pub struct AccountEdit {
     id: i64,
+    /// Google accounts keep their fixed servers, and use the email as username.
+    google: bool,
+    name: TextEdit,
+    email: TextEdit,
+    username: TextEdit,
     host: TextEdit,
     port: TextEdit,
-    security: Security,
-    /// The last save's outcome.
-    msg: Option<Result<String, String>>,
+    smtp_host: TextEdit,
+    smtp_port: TextEdit,
+    smtp_security: Security,
+    /// Blank keeps the saved password.
+    password: TextEdit,
+    folder: PathBuf,
+    error: Option<String>,
+    /// A password save is in flight: Save is disabled and Cancel does nothing.
+    saving: bool,
+}
+
+impl AccountEdit {
+    fn new(a: &Account) -> AccountEdit {
+        AccountEdit {
+            id: a.id,
+            google: is_google(a),
+            name: TextEdit::new(&a.name),
+            email: TextEdit::new(&a.email),
+            username: TextEdit::new(&a.username),
+            host: TextEdit::new(&a.host),
+            port: TextEdit::new(a.port.to_string()),
+            smtp_host: TextEdit::new(&a.smtp_host),
+            smtp_port: TextEdit::new(a.smtp_port.to_string()),
+            smtp_security: a.smtp_security,
+            password: TextEdit::new(""),
+            folder: a.folder.clone(),
+            error: None,
+            saving: false,
+        }
+    }
+}
+
+/// An account added with the Google tile: Gmail's incoming server, signing in as its email.
+fn is_google(a: &Account) -> bool {
+    a.host.eq_ignore_ascii_case(a.protocol.gmail_host()) && a.username.eq_ignore_ascii_case(&a.email)
+}
+
+/// The text a field of the edit form routes its edits to (a spare one once editing ended).
+fn edit_field(s: &mut State, f: fn(&mut AccountEdit) -> &mut TextEdit) -> &mut TextEdit {
+    match s.edit.as_mut() {
+        Some(e) => f(e),
+        None => &mut s.edit_sink,
+    }
 }
 
 /// Switches `security`, moving `port` along when it still holds the other choice's default.
@@ -402,8 +451,10 @@ pub struct State {
     compose: Compose,
     /// "Sent ✓" since this poll time (`Some(None)` until `poll` stamps it).
     sent_note: Option<Option<f64>>,
-    /// Settings › Accounts: each account's outgoing server as edited.
-    smtp_edits: Vec<SmtpEdit>,
+    /// The Account settings dialog is in edit mode.
+    edit: Option<AccountEdit>,
+    /// Receives edits that arrive after the edit form closed.
+    edit_sink: TextEdit,
 }
 
 /// Whether this run asks for a `--scene` (rune applies scenes to windowed runs too).
@@ -462,7 +513,8 @@ impl State {
             form: Form::default(),
             compose: Compose::default(),
             sent_note: None,
-            smtp_edits: Vec::new(),
+            edit: None,
+            edit_sink: TextEdit::new(""),
         };
         match db::open(&s.loc) {
             Ok(conn) => {
@@ -512,7 +564,7 @@ impl State {
         self.accounts = list
             .into_iter()
             .map(|(cfg, stats)| match old.iter().find(|o| o.cfg.id == cfg.id) {
-                Some(o) => AccountView { cfg, stats, fetching: o.fetching, status: o.status.clone(), error: o.error.clone() },
+                Some(o) => AccountView { cfg, stats, fetching: o.fetching, status: o.status.clone(), error: o.error.clone(), refetch: o.refetch.clone() },
                 None => AccountView::new(cfg, stats),
             })
             .collect();
@@ -597,6 +649,7 @@ impl State {
 
     fn select(&mut self, i: usize) {
         self.selected = Some(i);
+        self.edit = None;
         self.open = None;
         self.bounces_expanded = false;
         self.drawer = false;
@@ -867,6 +920,27 @@ impl State {
                 a.error = Some(e);
             }
         }
+        // Settings saved during that fetch: fetch again with them.
+        if let Some(password) = a.refetch.take()
+            && let Some(i) = self.accounts.iter().position(|a| a.cfg.id == id)
+        {
+            self.accounts[i].error = None;
+            self.start_fetch(i, password);
+        }
+    }
+
+    /// Fetches account `id` now, or right after the fetch already running ends.
+    fn request_fetch(&mut self, id: i64, password: Option<String>) {
+        let Some(i) = self.accounts.iter().position(|a| a.cfg.id == id) else { return };
+        let a = &mut self.accounts[i];
+        if a.fetching {
+            // Keep a new password asked for earlier when this request has none.
+            let earlier = a.refetch.take().flatten();
+            a.refetch = Some(password.or(earlier));
+            return;
+        }
+        a.error = None;
+        self.start_fetch(i, password);
     }
 
     fn fetch_selected(&mut self) {
@@ -965,12 +1039,8 @@ impl State {
             f.error = Some("Please choose a download folder.".into());
             return;
         };
-        if self.accounts.iter().any(|a| a.cfg.protocol == protocol && a.cfg.email.eq_ignore_ascii_case(&email)) {
-            f.error = Some(format!("{email} already has an account using {}.", protocol.name()));
-            return;
-        }
-        if let Some(other) = self.accounts.iter().find(|a| a.cfg.folder == folder) {
-            f.error = Some(format!("That folder is already used by {}. Choose another folder.", other.cfg.name));
+        if let Some((e, _)) = self.conflict(0, &email, protocol, &folder) {
+            self.form.error = Some(e);
             return;
         }
         let service = Account::service_for(protocol, &username, &host, port);
@@ -988,8 +1058,8 @@ impl State {
                 return self.finish_add(cfg, password, res);
             }
         };
-        f.error = Some("Saving password…".into());
-        f.saving = true;
+        self.form.error = Some("Saving password…".into());
+        self.form.saving = true;
         let spawned = rune::task::spawn("save-password", move || {
             let res = save_password(&cfg, &password);
             h.update(move |s, _| s.finish_add(cfg, password, res));
@@ -1028,53 +1098,178 @@ impl State {
     fn open_prefs(&mut self) {
         self.prefs_open = true;
         self.drawer = false;
-        self.load_smtp_edits();
         self.refresh_storage();
     }
 
-    /// Fills Settings › Accounts from the saved accounts.
-    fn load_smtp_edits(&mut self) {
-        self.smtp_edits = self
-            .accounts
-            .iter()
-            .map(|a| SmtpEdit {
-                id: a.cfg.id,
-                host: TextEdit::new(&a.cfg.smtp_host),
-                port: TextEdit::new(a.cfg.smtp_port.to_string()),
-                security: a.cfg.smtp_security,
-                msg: None,
-            })
-            .collect();
+    /// Another account already using this email with this protocol, or this folder: the
+    /// error and the field key to focus. `exclude` is the account being edited (0 for none).
+    fn conflict(&self, exclude: i64, email: &str, protocol: Protocol, folder: &std::path::Path) -> Option<(String, &'static str)> {
+        let others = || self.accounts.iter().map(|a| &a.cfg).filter(|a| a.id != exclude);
+        if others().any(|a| a.protocol == protocol && a.email.eq_ignore_ascii_case(email)) {
+            return Some((format!("{email} already has an account using {}.", protocol.name()), "acct-email"));
+        }
+        others()
+            .find(|a| a.folder == folder)
+            .map(|other| (format!("That folder is already used by {}. Choose another folder.", other.name), "acct-folder"))
     }
 
-    fn set_smtp_security(&mut self, i: usize, to: Security) {
-        if let Some(e) = self.smtp_edits.get_mut(i) {
-            pick_security(&mut e.port, &mut e.security, to);
+    /// Settings › Accounts → "Edit…": shows that account's settings dialog in edit mode.
+    fn edit_account(&mut self, id: i64) {
+        let Some(i) = self.accounts.iter().position(|a| a.cfg.id == id) else { return };
+        self.prefs_open = false;
+        if self.selected != Some(i) {
+            self.select(i);
+        }
+        self.show_settings = true;
+        self.start_edit();
+    }
+
+    fn start_edit(&mut self) {
+        self.edit = self.account().map(|a| AccountEdit::new(&a.cfg));
+    }
+
+    /// Leaves edit mode without saving, unless a save is in flight.
+    fn cancel_edit(&mut self) {
+        if !self.edit.as_ref().is_some_and(|e| e.saving) {
+            self.edit = None;
         }
     }
 
-    /// Saves one account's outgoing server from Settings › Accounts, focusing the field that
-    /// failed validation (when there is a `tx`).
-    fn save_smtp(&mut self, i: usize, tx: Option<&mut Tx>) {
-        let Some(e) = self.smtp_edits.get(i) else { return };
-        let id = e.id;
-        let res = parse_smtp(&e.host.text, &e.port.text).and_then(|(host, port)| {
-            let conn = self.db.as_ref().ok_or("The mail database is not open.")?;
-            db::update_smtp(conn, id, &host, port, e.security).map_err(|e| format!("Could not save: {e}"))?;
-            Ok(format!("Saved: {host}:{port} ({})", e.security.label()))
+    /// Escape or a click outside: cancels an edit first, then closes the dialog.
+    fn dismiss_settings(&mut self) {
+        if self.edit.is_some() {
+            self.cancel_edit();
+        } else {
+            self.show_settings = false;
+        }
+    }
+
+    /// The ✕ button: closes the dialog, dropping any edit (not while saving).
+    fn close_settings(&mut self) {
+        if !self.edit.as_ref().is_some_and(|e| e.saving) {
+            self.edit = None;
+            self.show_settings = false;
+        }
+    }
+
+    fn set_edit_security(&mut self, to: Security) {
+        if let Some(e) = &mut self.edit {
+            pick_security(&mut e.smtp_port, &mut e.smtp_security, to);
+        }
+    }
+
+    /// Validates the edit form as add-account does. On an error it is shown, and the field
+    /// that caused it is focused when there is a `tx`. A new password is saved to the
+    /// account's existing Keychain entry first; the row is updated once that succeeds.
+    fn save_edit(&mut self, tx: Option<&mut Tx>) {
+        let Some(e) = self.edit.as_ref().filter(|e| !e.saving) else { return };
+        let Some(old) = self.accounts.iter().map(|a| &a.cfg).find(|a| a.id == e.id).cloned() else { return };
+        let res = (|| -> Result<Account, (String, &'static str)> {
+            let get = |t: &TextEdit| t.text.trim().to_string();
+            let (name, email) = (get(&e.name), get(&e.email));
+            if name.is_empty() {
+                return Err(("Please fill in the display name.".into(), "acct-name"));
+            }
+            if email.is_empty() {
+                return Err(("Please fill in the email.".into(), "acct-email"));
+            }
+            crate::check_address(&email).map_err(|m| (m, "acct-email"))?;
+            let username = if e.google { email.clone() } else { Some(get(&e.username)).filter(|u| !u.is_empty()).unwrap_or_else(|| email.clone()) };
+            crate::check_credentials(&username, "").map_err(|m| (m, "acct-username"))?;
+            crate::check_credentials("", &e.password.text).map_err(|m| (m, "acct-password"))?;
+            let (host, port) = if e.google {
+                (old.host.clone(), old.port)
+            } else {
+                let host = get(&e.host);
+                if host.is_empty() {
+                    return Err(("Please fill in the host.".into(), "acct-host"));
+                }
+                match get(&e.port).parse::<u16>() {
+                    Ok(p) if p > 0 => (host, p),
+                    _ => return Err(("Port must be a number from 1 to 65535.".into(), "acct-port")),
+                }
+            };
+            let (smtp_host, smtp_port, smtp_security) = if e.google {
+                (GMAIL_SMTP.to_string(), Security::Tls.default_port(), Security::Tls)
+            } else {
+                let (h, p) = parse_smtp(&e.smtp_host.text, &e.smtp_port.text)
+                    .map_err(|m| (m, if parse_smtp(&e.smtp_host.text, "1").is_err() { "acct-smtp-host" } else { "acct-smtp-port" }))?;
+                (h, p, e.smtp_security)
+            };
+            if let Some(c) = self.conflict(e.id, &email, old.protocol, &e.folder) {
+                return Err(c);
+            }
+            // The Keychain service stays as it is, so the password is still found.
+            Ok(Account { name, email, host, port, username, folder: e.folder.clone(), smtp_host, smtp_port, smtp_security, ..old.clone() })
+        })();
+        let cfg = match res {
+            Ok(cfg) => cfg,
+            Err((msg, key)) => {
+                if let Some(tx) = tx {
+                    tx.focus(key, true);
+                }
+                if let Some(e) = &mut self.edit {
+                    e.error = Some(msg);
+                }
+                return;
+            }
+        };
+        let password = Some(e.password.text.to_string()).filter(|p| !p.is_empty());
+        // The row first: if that fails nothing has changed, not even the Keychain.
+        let saved = self.db.as_ref().ok_or_else(|| "The mail database is not open.".to_string()).and_then(|conn| {
+            db::update_account(conn, &cfg).map_err(|e| format!("Could not save the account: {e}"))
         });
-        let ok = res.is_ok();
-        if let (Err(_), Some(tx)) = (&res, tx)
-            && parse_smtp(&e.host.text, &e.port.text).is_err()
+        if let Err(msg) = saved {
+            if let Some(e) = &mut self.edit {
+                e.error = Some(msg);
+            }
+            return;
+        }
+        let refetch = password.is_some() || (&old.host, old.port, &old.username) != (&cfg.host, cfg.port, &cfg.username);
+        self.reload_accounts();
+        // A scene never writes to the Keychain; without a new password there is nothing to write.
+        let Some(pw) = password.clone().filter(|_| !self.scene) else {
+            return self.finish_edit(cfg.id, refetch, password, Ok(()));
+        };
+        // Headless, the credential store is in memory, so saving inline is fine.
+        let h = match &self.handle {
+            Some(h) if !rune::is_headless() => h.clone(),
+            _ => {
+                let res = save_password(&cfg, &pw);
+                return self.finish_edit(cfg.id, refetch, password, res);
+            }
+        };
+        if let Some(e) = &mut self.edit {
+            e.saving = true;
+            e.error = Some("Saving password…".into());
+        }
+        let id = cfg.id;
+        let spawned = rune::task::spawn("save-password", move || {
+            let res = save_password(&cfg, &pw);
+            h.update(move |s, _| s.finish_edit(id, refetch, password, res));
+        });
+        if let Err(err) = spawned
+            && let Some(e) = &mut self.edit
         {
-            let field = if parse_smtp(&e.host.text, "1").is_err() { "host" } else { "port" };
-            tx.focus(format!("smtp-{field}-{id}"), true);
+            e.saving = false;
+            e.error = Some(format!("Settings saved, but the new password was not: {err}"));
         }
-        if let Some(e) = self.smtp_edits.get_mut(i) {
-            e.msg = Some(res);
+    }
+
+    /// The account row is saved; `res` is the new password's Keychain write (Ok when there was
+    /// none). On success leaves edit mode and, when the incoming sign-in changed, fetches again
+    /// (after any fetch already running). A failed password write stays in the form to retry.
+    fn finish_edit(&mut self, id: i64, refetch: bool, password: Option<String>, res: Result<(), String>) {
+        if let Err(msg) = res {
+            if let Some(e) = &mut self.edit {
+                e.saving = false;
+                e.error = Some(format!("Settings saved, but the new password was not: {msg}"));
+            }
+            return;
         }
-        if ok {
-            self.reload_accounts();
+        self.edit = None;
+        if refetch {
+            self.request_fetch(id, password);
         }
     }
 
@@ -1506,6 +1701,19 @@ fn scene_compose(s: &mut State) {
     s.open_compose();
 }
 
+/// The redesign mailbox with Account settings open (read-only).
+fn scene_account_settings(s: &mut State) {
+    scene_redesign(s);
+    s.show_settings = true;
+}
+
+/// The redesign mailbox with Account settings open in edit mode.
+fn scene_account_edit(s: &mut State) {
+    scene_redesign(s);
+    s.show_settings = true;
+    s.start_edit();
+}
+
 type Scene = (&'static str, fn(&mut State));
 
 /// Every scene starts with [`scene_empty`], which moves onto an in-memory database.
@@ -1516,6 +1724,8 @@ const SCENES: &[Scene] = &[
     ("add-dialog-pop", scene_add_dialog_pop),
     ("redesign", scene_redesign),
     ("compose", scene_compose),
+    ("account-settings", scene_account_settings),
+    ("account-edit", scene_account_edit),
 ];
 
 /// Height of the app-drawn titlebar band, in points.
@@ -1749,24 +1959,123 @@ mod tests {
     }
 
     #[test]
-    fn settings_accounts_validates_and_saves_the_outgoing_server() {
-        let (mut s, _) = offline_state("smtp-settings");
-        s.open_prefs();
-        assert_eq!(s.smtp_edits.len(), 1);
-        assert_eq!(&*s.smtp_edits[0].host.text, "smtp.example.net");
-        s.smtp_edits[0].host = TextEdit::new("");
-        s.save_smtp(0, None);
-        assert!(matches!(&s.smtp_edits[0].msg, Some(Err(_))));
-        s.smtp_edits[0].host = TextEdit::new("mail.example.net");
-        s.smtp_edits[0].port = TextEdit::new("0");
-        s.save_smtp(0, None);
-        assert!(matches!(&s.smtp_edits[0].msg, Some(Err(_))));
-        s.set_smtp_security(0, Security::StartTls);
-        s.smtp_edits[0].port = TextEdit::new("587");
-        s.save_smtp(0, None);
-        assert!(matches!(&s.smtp_edits[0].msg, Some(Ok(_))));
-        let cfg = &s.accounts[0].cfg;
-        assert_eq!((cfg.smtp_host.as_str(), cfg.smtp_port, cfg.smtp_security), ("mail.example.net", 587, Security::StartTls));
+    fn editing_an_account_validates_then_saves_and_keeps_the_keychain_service() {
+        let (mut s, dir) = offline_state("edit");
+        let other = demo_account("Other", "other@example.org", Protocol::Imap, "imap.example.org", dir.join("other"));
+        db::insert_account(s.db.as_ref().unwrap(), &other).unwrap();
+        s.reload_accounts();
+        let before = s.accounts[0].cfg.clone();
+        s.show_settings = true;
+        s.start_edit();
+        let e = s.edit.as_mut().unwrap();
+        assert_eq!((&*e.name.text, &*e.host.text, &*e.smtp_port.text, &*e.password.text), ("Lei", "imap.example.net", "465", ""));
+        let mut fails = |f: fn(&mut AccountEdit), msg: &str| {
+            let mut e = AccountEdit::new(&before);
+            f(&mut e);
+            s.edit = Some(e);
+            s.save_edit(None);
+            let err = s.edit.as_ref().and_then(|e| e.error.clone()).unwrap_or_default();
+            assert!(err.contains(msg), "expected {msg:?}, got {err:?}");
+        };
+        fails(|e| e.name = TextEdit::new(" "), "display name");
+        fails(|e| e.email = TextEdit::new("not-an-email"), "valid email");
+        fails(|e| e.email = TextEdit::new("OTHER@example.org"), "already has an account");
+        fails(|e| e.port = TextEdit::new("70000"), "Port");
+        fails(|e| e.smtp_host = TextEdit::new(""), "outgoing");
+        fails(|e| e.smtp_port = TextEdit::new("x"), "outgoing port");
+        fails(|e| e.password = TextEdit::new("a\r\nb"), "Password");
+        fails(|e| e.username = TextEdit::new("me\nX"), "Username");
+        let mut e = AccountEdit::new(&before);
+        e.folder = dir.join("other");
+        s.edit = Some(e);
+        s.save_edit(None);
+        assert!(s.edit.as_ref().and_then(|e| e.error.as_deref()).is_some_and(|m| m.contains("already used by Other")));
+
+        // A valid edit: everything but protocol and Keychain service changes.
+        s.set_edit_security(Security::StartTls);
+        let e = s.edit.as_mut().unwrap();
+        e.error = None;
+        e.folder = dir.join("moved");
+        e.name = TextEdit::new("Lei T");
+        e.host = TextEdit::new("imap2.example.net");
+        e.smtp_host = TextEdit::new("smtp2.example.net");
+        s.save_edit(None);
+        assert!(s.edit.is_none(), "edit mode ends on save");
+        let after = &s.accounts.iter().find(|a| a.cfg.id == before.id).unwrap().cfg;
+        assert_eq!((after.name.as_str(), after.host.as_str(), after.smtp_host.as_str(), after.smtp_port, after.smtp_security), ("Lei T", "imap2.example.net", "smtp2.example.net", 587, Security::StartTls));
+        assert_eq!(after.folder, dir.join("moved"));
+        assert_eq!((after.service.as_str(), after.protocol), (before.service.as_str(), before.protocol));
+        assert_eq!(db::accounts(s.db.as_ref().unwrap()).unwrap()[0], *after);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_sign_in_change_during_a_fetch_fetches_again_when_it_ends() {
+        let (mut s, _) = offline_state("edit-refetch");
+        let id = s.accounts[0].cfg.id;
+        // The startup fetch is still running when the user fixes the host and password.
+        s.accounts[0].fetching = true;
+        s.show_settings = true;
+        s.start_edit();
+        let e = s.edit.as_mut().unwrap();
+        e.host = TextEdit::new("imap.fixed.example");
+        e.password = TextEdit::new("new pw");
+        s.save_edit(None);
+        assert!(s.edit.is_none());
+        assert_eq!(s.accounts[0].refetch, Some(Some("new pw".into())), "queued with the new password");
+        assert_eq!(s.accounts[0].cfg.host, "imap.fixed.example", "the queued fetch reads the saved settings");
+        // A later name-only edit queues nothing and keeps the queued password.
+        s.start_edit();
+        s.edit.as_mut().unwrap().name = TextEdit::new("Renamed");
+        s.save_edit(None);
+        assert_eq!(s.accounts[0].refetch, Some(Some("new pw".into())));
+        // The running fetch fails (old settings); the queued fetch starts and clears its error.
+        s.fetch_done(id, Err("Cannot connect to imap.example.net:993".into()));
+        assert_eq!(s.accounts[0].refetch, None, "taken by the new fetch");
+        assert_eq!(s.accounts[0].error, None);
+        // With no fetch running, nothing is queued (it starts at once).
+        s.start_edit();
+        s.edit.as_mut().unwrap().port = TextEdit::new("143");
+        s.save_edit(None);
+        assert_eq!(s.accounts[0].refetch, None);
+    }
+
+    #[test]
+    fn escape_cancels_an_edit_before_closing_the_dialog() {
+        let (mut s, _) = offline_state("edit-esc");
+        s.show_settings = true;
+        s.start_edit();
+        s.edit.as_mut().unwrap().name = TextEdit::new("Changed");
+        s.dismiss_settings();
+        assert!(s.edit.is_none() && s.show_settings);
+        assert_eq!(s.accounts[0].cfg.name, "Lei", "cancel saves nothing");
+        s.dismiss_settings();
+        assert!(!s.show_settings);
+        // Not while a save is in flight.
+        s.show_settings = true;
+        s.start_edit();
+        s.edit.as_mut().unwrap().saving = true;
+        s.dismiss_settings();
+        s.close_settings();
+        assert!(s.edit.is_some() && s.show_settings);
+        s.save_edit(None);
+        assert!(s.edit.as_ref().unwrap().saving, "Save is ignored while saving");
+    }
+
+    #[test]
+    fn google_accounts_keep_their_fixed_servers() {
+        let (mut s, dir) = offline_state("edit-google");
+        let g = demo_account("G", "me@gmail.com", Protocol::Imap, "imap.gmail.com", dir.join("g"));
+        let id = db::insert_account(s.db.as_ref().unwrap(), &g).unwrap();
+        s.reload_accounts();
+        s.edit_account(id);
+        assert!(s.show_settings && s.edit.as_ref().is_some_and(|e| e.google && e.id == id));
+        let e = s.edit.as_mut().unwrap();
+        e.email = TextEdit::new("new@gmail.com");
+        e.host = TextEdit::new("ignored.example");
+        s.save_edit(None);
+        let cfg = &s.accounts.iter().find(|a| a.cfg.id == id).unwrap().cfg;
+        assert_eq!((cfg.email.as_str(), cfg.username.as_str(), cfg.host.as_str(), cfg.smtp_host.as_str()), ("new@gmail.com", "new@gmail.com", "imap.gmail.com", "smtp.gmail.com"));
     }
 
     /// Applying any scene to a state on a real database file leaves the file's rows alone.
