@@ -35,6 +35,8 @@ struct Pal {
     sel: Color,
     hover: Color,
     error: Color,
+    /// Height of the app-drawn titlebar band (`cx.chrome_insets().height`): 0 where the native frame stays.
+    top: f32,
 }
 
 fn hex(s: &str) -> Color {
@@ -57,7 +59,14 @@ impl Pal {
             sel: hex("#22324D"),
             hover: hex("#24262C"),
             error: hex("#FF8A80"),
+            top: 0.0,
         }
+    }
+
+    /// The titlebar band at the top of a pane: keeps content clear of the traffic lights and
+    /// moves the window.
+    fn band(&self, fill: Color) -> El {
+        el().w_full().h(self.top).fill(fill).window_drag().a11y_hidden()
     }
 
     fn t(&self, s: impl Into<String>, style: TextStyle) -> El {
@@ -184,6 +193,7 @@ fn sidebar(s: &State, p: &Pal) -> El {
     }
 
     let mut side = col().key("sidebar").w(240.0).h_full().fill(p.side)
+        .child(p.band(p.side))
         .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(top));
     if let Some(a) = s.account() {
         side = side.child(sync_card(s, a, p));
@@ -217,7 +227,7 @@ fn sync_card(s: &State, a: &super::AccountView, p: &Pal) -> El {
 
 /// The narrow layout's icon rail.
 fn rail(s: &State, p: &Pal) -> El {
-    let mut r = col().key("rail").w(52.0).h_full().py(10.0).gap(4.0).center().fill(p.side)
+    let mut r = col().w_full().grow(1.0).min_h(0.0).px(8.0).py(10.0).gap(4.0)
         .child(el().key("btn-drawer").role("button").label("Show sidebar").size(36.0, 36.0).center().radius(8.0).hover(p.hover)
             .on_press(|s: &mut State| s.drawer = !s.drawer)
             .child(p.t("☰", HEAD)));
@@ -228,7 +238,7 @@ fn rail(s: &State, p: &Pal) -> El {
             .on_press(move |s: &mut State| s.set_prefs(|p| p.view = v))
             .child(text(GLYPHS[i]).font(BODY).color(if on { p.accent } else { p.muted })));
     }
-    r
+    col().key("rail").w(52.0).h_full().fill(p.side).child(p.band(p.side)).child(r)
 }
 
 // ---------- Message list ----------
@@ -313,7 +323,7 @@ fn group_row(s: &State, p: &Pal, count: usize) -> El {
 }
 
 fn message_list(s: &State, p: &Pal) -> El {
-    let pane = col().key("list-pane").grow(2.0).max_w(480.0).min_w(300.0).h_full().fill(p.list).child(list_header(s, p))
+    let pane = col().key("list-pane").grow(2.0).max_w(480.0).min_w(300.0).h_full().fill(p.list).child(p.band(p.list)).child(list_header(s, p))
         .child(el().w_full().h(1.0).fill(p.line));
     if s.selected_id().is_none() {
         return pane.child(col().key("message-list").w_full().grow(1.0).center().child(p.m("Add an account to get started.", BODY)));
@@ -350,7 +360,7 @@ fn tool(p: &Pal, key: &str, label: &str) -> El {
 }
 
 fn reader(s: &State, p: &Pal) -> El {
-    let mut pane = col().key("reader").grow(3.0).min_w(0.0).h_full().fill(p.bg);
+    let mut pane = col().key("reader").grow(3.0).min_w(0.0).h_full().fill(p.bg).child(p.band(p.bg));
     if s.undo.is_some() {
         pane = pane.child(row().key("undo-bar").role("status").w_full().px(16.0).py(8.0).gap(10.0).fill(p.sel)
             .child(p.t("Deleted", BODY).grow(1.0))
@@ -372,7 +382,7 @@ fn reader(s: &State, p: &Pal) -> El {
         .child(p.m(if pos > 0 { format!("{pos} of {of}") } else { format!("– of {of}") }, SMALL).key("reader-position"))
         .child(tool(p, "btn-prev", "‹").label("Previous message").on_press_tx(|s: &mut State, tx| s.step(-1, tx)))
         .child(tool(p, "btn-next", "›").label("Next message").on_press_tx(|s: &mut State, tx| s.step(1, tx)));
-    let toolbar = row().key("reader-toolbar").role("toolbar").w_full().px(16.0).py(10.0).gap(10.0).child(actions).child(nav);
+    let toolbar = row().key("reader-toolbar").role("toolbar").w_full().px(16.0).py(12.0).gap(10.0).child(actions).child(nav);
 
     let name = sender(&m.from_name, &m.from_addr);
     let from = if m.from_name.is_empty() { m.from_addr.clone() } else { format!("{} <{}>", m.from_name, m.from_addr) };
@@ -554,7 +564,7 @@ fn add_dialog(s: &State, p: &Pal) -> El {
 // ---------- Root ----------
 
 pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = Pal::new(&s.prefs.accent);
+    let p = Pal { top: cx.chrome_insets().height, ..Pal::new(&s.prefs.accent) };
     let narrow = cx.window_size().0 < 900.0;
     let mut main = row().w_full().h_full().fill(p.bg);
     main = if narrow { main.child(rail(s, &p)) } else { main.child(sidebar(s, &p)) };

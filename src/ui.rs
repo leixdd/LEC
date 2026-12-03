@@ -1159,6 +1159,9 @@ const SCENES: &[Scene] = &[
     ("redesign", scene_redesign),
 ];
 
+/// Height of the app-drawn titlebar band, in points.
+const TITLEBAR: f32 = 32.0;
+
 /// The app, ready to `run()` or drive headless.
 pub fn app() -> App<State> {
     let spec = AppSpec {
@@ -1168,7 +1171,9 @@ pub fn app() -> App<State> {
         on_key: Some(on_key),
         ..AppSpec::new("Local Email Client", (1280.0, 800.0), init, view::view)
     };
-    let app = App::new(spec).on_key_capture(on_key_capture);
+    // The app draws a 32 pt titlebar band (see `Pal::band`): the traffic lights sit centred in
+    // it on macOS instead of over the account card, and the band drags the window.
+    let app = App::new(spec).on_key_capture(on_key_capture).titlebar(rune::Titlebar::new(TITLEBAR));
     let h = app.handle();
     app.on_ready(move |_| {
         let h2 = h.clone();
