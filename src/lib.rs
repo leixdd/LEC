@@ -645,12 +645,12 @@ pub fn random_token() -> String {
     format!("{:016x}{:016x}", half(1), half(2))
 }
 
-/// Checks one bare email address: `local@domain`, with no spaces, controls or characters
-/// that would break a header or an SMTP command.
+/// Checks one bare email address: `local@domain` with a single `@`, and no spaces, controls
+/// or characters that would break a header or an SMTP command.
 pub fn check_address(addr: &str) -> Result<(), String> {
     let bad = |c: char| c.is_whitespace() || c.is_control() || "<>,;:\"()[]\\".contains(c);
     match addr.rsplit_once('@') {
-        Some((local, domain)) if !local.is_empty() && !domain.is_empty() && !addr.contains(bad) && !domain.contains('@') && !domain.starts_with('.') && !domain.ends_with('.') => {
+        Some((local, domain)) if !local.is_empty() && !domain.is_empty() && !addr.contains(bad) && !local.contains('@') && !domain.starts_with('.') && !domain.ends_with('.') => {
             Ok(())
         }
         _ => Err(format!("Not a valid email address: {addr}")),

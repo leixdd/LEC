@@ -470,3 +470,115 @@ fn storage_info_never_creates_a_missing_database() {
     assert!(!path.exists(), "the database file must not be created");
     assert!(!parent.exists(), "its folder must not be created");
 }
+
+// ---------- Folders: Inbox and Sent ----------
+
+fn sent_row(n: i64, to: &str, subject: &str, ts: i64) -> Derived {
+    Derived { to_addr: to.into(), ..row(n, "Me", "me@example.com", subject, ts) }
+}
+
+#[test]
+fn inbox_and_sent_are_separate_folders() {
+    let s = Scratch::new("folders");
+    let conn = s.db();
+    let id = db::insert_account(&conn, &account("me@example.com", Protocol::Imap, &s.0)).unwrap();
+    db::insert_derived(&conn, id, "1", &s.0.join("1.eml"), &row(1, "Alice", "alice@example.com", "Inbox mail", 100)).unwrap();
+    db::insert_derived(&conn, id, "sent-7", &s.0.join("sent-7.eml"), &sent_row(2, "bob@example.com", "Server sent", 200)).unwrap();
+    db::insert_derived(&conn, id, "local-1-abc", &s.0.join("local-1-abc.eml"), &sent_row(3, "carol@example.com", "App sent", 300)).unwrap();
+    assert_eq!((db::folder_of("1"), db::folder_of("sent-7"), db::folder_of("local-1-abc")), (db::INBOX, db::SENT, db::SENT));
+
+    let q = |view| Query { account: id, view, ..Query::default() };
+    let (rows, total) = db::query(&conn, &q(View::All)).unwrap();
+    assert_eq!((rows.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(), total), (vec!["Inbox mail"], 1));
+    let (rows, total) = db::query(&conn, &q(View::Sent)).unwrap();
+    assert_eq!((rows.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(), total), (vec!["App sent", "Server sent"], 2));
+    assert_eq!(rows[0].to_addr, "carol@example.com");
+    // Sent mail is stored read, and no inbox view shows it.
+    assert!(rows.iter().all(|r| r.read));
+    assert_eq!(ids(&conn, &q(View::Unread)), ["Inbox mail"]);
+
+    db::refresh_stats(&conn, id).unwrap();
+    let st = db::stats(&conn, id).unwrap();
+    assert_eq!((st.downloaded, st.unread, st.sent), (1, 1, 2));
+    // Top senders count the inbox only.
+    assert_eq!(db::top_senders(&conn, id, 5).unwrap().len(), 1);
+    let sent_id = rows[0].id;
+    assert_eq!(db::message(&conn, sent_id).unwrap().unwrap().folder, db::SENT);
+}
+
+#[test]
+fn search_and_sort_work_in_sent_by_recipient() {
+    let s = Scratch::new("sent-search");
+    let conn = s.db();
+    let id = db::insert_account(&conn, &account("me@example.com", Protocol::Imap, &s.0)).unwrap();
+    db::insert_derived(&conn, id, "sent-1", &s.0.join("a.eml"), &sent_row(1, "zed@example.com", "First", 100)).unwrap();
+    db::insert_derived(&conn, id, "sent-2", &s.0.join("b.eml"), &sent_row(2, "amy@example.com", "Second", 200)).unwrap();
+    let q = |search: &str, sort| Query { account: id, view: View::Sent, search: search.into(), sort, ..Query::default() };
+    assert_eq!(ids(&conn, &q("amy", Sort::Newest)), ["Second"]);
+    assert_eq!(ids(&conn, &q("first", Sort::Newest)), ["First"]);
+    assert_eq!(ids(&conn, &q("", Sort::SenderAz)), ["Second", "First"]);
+    assert_eq!(ids(&conn, &q("", Sort::Oldest)), ["First", "Second"]);
+    // In the inbox a recipient is not a search match.
+    let inbox = Query { account: id, search: "amy".into(), ..Query::default() };
+    assert!(ids(&conn, &inbox).is_empty());
+}
+
+#[test]
+fn a_synced_copy_of_an_app_sent_message_is_not_shown_twice() {
+    let s = Scratch::new("sent-dedupe");
+    let conn = s.db();
+    let id = db::insert_account(&conn, &account("me@example.com", Protocol::Imap, &s.0)).unwrap();
+    let mail = eml("hello@example.com", "Me <me@example.com>", "Hello", "Thu, 03 Dec 2026 10:00:00 +0000", "hi");
+    // Sent from the app, then the same message synced from the server's Sent mailbox.
+    assert!(db::insert_message(&conn, id, "local-1-x", &s.0.join("local-1-x.eml"), &mail).unwrap());
+    assert!(!db::insert_message(&conn, id, "sent-42", &s.0.join("sent-42.eml"), &mail).unwrap());
+    assert!(db::has_uid(&conn, id, "sent-42").unwrap(), "the server copy is remembered, so it is not fetched again");
+    let sent = Query { account: id, view: View::Sent, ..Query::default() };
+    assert_eq!(ids(&conn, &sent), ["Hello"]);
+    // Mailing yourself: the same Message-ID in the inbox is its own message.
+    assert!(db::insert_message(&conn, id, "9", &s.0.join("9.eml"), &mail).unwrap());
+    assert_eq!(ids(&conn, &Query { account: id, ..Query::default() }), ["Hello"]);
+}
+
+#[test]
+fn reconcile_puts_sent_files_in_the_sent_folder() {
+    let s = Scratch::new("sent-reconcile");
+    let conn = s.db();
+    let folder = s.0.join("mail");
+    let id = db::insert_account(&conn, &account("me@example.com", Protocol::Imap, &folder)).unwrap();
+    let a = Account { id, ..account("me@example.com", Protocol::Imap, &folder) };
+    save_eml(&folder, "5", &eml("a@x", "A <a@example.com>", "In", "Thu, 03 Dec 2026 10:00:00 +0000", "x")).unwrap();
+    save_eml(&folder, "sent-5", &eml("b@x", "Me <me@example.com>", "Out 1", "Thu, 03 Dec 2026 10:00:00 +0000", "x")).unwrap();
+    save_eml(&folder, "local-1-y", &eml("c@x", "Me <me@example.com>", "Out 2", "Thu, 03 Dec 2026 11:00:00 +0000", "x")).unwrap();
+    assert_eq!(db::reconcile(&conn, &a).unwrap(), 3);
+    assert_eq!(ids(&conn, &Query { account: id, ..Query::default() }), ["In"]);
+    assert_eq!(ids(&conn, &Query { account: id, view: View::Sent, ..Query::default() }), ["Out 2", "Out 1"]);
+}
+
+#[test]
+fn outgoing_settings_are_saved_and_updated() {
+    let s = Scratch::new("smtp-settings");
+    let conn = s.db();
+    let id = db::insert_account(&conn, &account("me@example.com", Protocol::Imap, &s.0)).unwrap();
+    let a = &db::accounts(&conn).unwrap()[0];
+    assert_eq!((a.smtp_host.as_str(), a.smtp_port, a.smtp_security), ("smtp.example.com", 465, Security::Tls));
+    db::update_smtp(&conn, id, "mail.example.com", 587, Security::StartTls).unwrap();
+    let a = &db::accounts(&conn).unwrap()[0];
+    assert_eq!((a.smtp_host.as_str(), a.smtp_port, a.smtp_security), ("mail.example.com", 587, Security::StartTls));
+}
+
+#[test]
+fn imported_json_accounts_get_outgoing_defaults() {
+    let s = Scratch::new("json-smtp");
+    let conn = s.db();
+    let json = s.0.join("accounts.json");
+    fs::write(
+        &json,
+        r#"[{"name":"G","email":"me@gmail.com","protocol":"Imap","host":"imap.gmail.com","port":993,"username":"me@gmail.com","folder":"/tmp/g"},
+            {"name":"P","email":"me@x.com","protocol":"Pop3","host":"pop.x.com","port":995,"username":"me","folder":"/tmp/p"}]"#,
+    )
+    .unwrap();
+    db::import_accounts_json(&conn, &json).unwrap();
+    let hosts: Vec<_> = db::accounts(&conn).unwrap().into_iter().map(|a| (a.smtp_host, a.smtp_port)).collect();
+    assert_eq!(hosts, [("smtp.gmail.com".to_string(), 465), ("smtp.x.com".to_string(), 465)]);
+}

@@ -845,3 +845,70 @@ pub fn storage_info(loc: &str) -> Result<StorageInfo> {
 pub fn utc_offset(conn: &Connection) -> Result<i64> {
     conn.query_row("SELECT unixepoch('now', 'localtime') - unixepoch('now')", [], |r| r.get(0))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A version 1 database with accounts and messages, as the last release left it.
+    fn v1(loc: &str) -> Connection {
+        let conn = Connection::open_with_flags(loc, OpenFlags::default() | OpenFlags::SQLITE_OPEN_URI).unwrap();
+        conn.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = 1; COMMIT;")).unwrap();
+        for (id, email, host, proto) in [(1, "me@gmail.com", "imap.gmail.com", "IMAP"), (2, "me@x.com", "imap.x.com", "IMAP"), (3, "me@y.org", "pop3.y.org", "POP3"), (4, "me@z.net", "mail.z.net", "POP3")] {
+            conn.execute(
+                "INSERT INTO accounts(id, name, email, protocol, host, port, username, folder, keychain_service, created_at) VALUES (?1, 'n', ?2, ?3, ?4, 993, ?2, '/tmp/f', 'svc', 0)",
+                params![id, email, proto, host],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO account_stats(account_id, downloaded) VALUES (?1, 1)", [id]).unwrap();
+        }
+        conn.execute("INSERT INTO messages(account_id, uid, path, message_id, subject, starred) VALUES (2, '7', '/tmp/f/7.eml', '<a@x>', 'Old', 1)", []).unwrap();
+        conn
+    }
+
+    #[test]
+    fn version_1_is_migrated_in_place_with_outgoing_defaults() {
+        let loc = memory_location();
+        let _keep = v1(&loc);
+        let conn = open(&loc).unwrap();
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let smtp: Vec<(String, u16, Security)> = accounts(&conn).unwrap().into_iter().map(|a| (a.smtp_host, a.smtp_port, a.smtp_security)).collect();
+        assert_eq!(
+            smtp,
+            [
+                ("smtp.gmail.com".into(), 465, Security::Tls),
+                ("smtp.x.com".into(), 465, Security::Tls),
+                ("smtp.y.org".into(), 465, Security::Tls),
+                ("mail.z.net".into(), 465, Security::Tls),
+            ]
+        );
+        // The old message is kept, in the inbox, with its flags.
+        let (folder, starred, subject): (String, bool, String) =
+            conn.query_row("SELECT folder, starred, subject FROM messages WHERE uid = '7'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((folder.as_str(), starred, subject.as_str()), (INBOX, true, "Old"));
+        // Message-IDs are now unique per folder: the same one may also be in Sent.
+        let d = derive::Derived { message_id: "<a@x>".into(), ..Default::default() };
+        assert!(insert_derived(&conn, 2, "sent-1", Path::new("/tmp/f/sent-1.eml"), &d).unwrap());
+        assert!(!insert_derived(&conn, 2, "8", Path::new("/tmp/f/8.eml"), &d).unwrap(), "still unique within the inbox");
+        // Opening again changes nothing.
+        drop(conn);
+        let again = open(&loc).unwrap();
+        assert_eq!(accounts(&again).unwrap().len(), 4);
+        let n: i64 = again.query_row("SELECT count(*) FROM messages", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn a_failed_migration_leaves_version_1_untouched() {
+        let loc = memory_location();
+        let keep = v1(&loc);
+        // A column the migration adds already exists: the ALTER fails and everything rolls back.
+        keep.execute_batch("ALTER TABLE messages ADD COLUMN folder TEXT").unwrap();
+        assert!(open(&loc).is_err());
+        let version: i64 = keep.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(version, 1);
+        let cols: i64 = keep.query_row("SELECT count(*) FROM pragma_table_info('accounts') WHERE name = 'smtp_host'", [], |r| r.get(0)).unwrap();
+        assert_eq!(cols, 0);
+    }
+}

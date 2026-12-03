@@ -1657,6 +1657,111 @@ mod tests {
         assert_eq!(crate::derive(raw.as_bytes(), 0).ts, ts);
     }
 
+    /// A scene state with one account whose folder is a fresh temp dir (sends stay offline).
+    fn offline_state(name: &str) -> (State, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lec-ui-test-{name}-{}-{}", std::process::id(), crate::random_token()));
+        let mut s = State::new(db::memory_location(), None);
+        s.scene = true;
+        let a = demo_account("Lei", "lei@example.net", Protocol::Imap, "imap.example.net", dir.clone());
+        db::insert_account(s.db.as_ref().unwrap(), &a).unwrap();
+        s.reload_accounts();
+        s.select(0);
+        (s, dir)
+    }
+
+    #[test]
+    fn compose_validates_then_stores_the_sent_copy() {
+        let (mut s, dir) = offline_state("compose");
+        s.open_compose();
+        assert!(s.compose.open);
+        s.compose.to = TextEdit::new("not an address");
+        s.send_compose();
+        assert!(s.compose.open && s.compose.error.as_deref().is_some_and(|e| e.contains("not an address")));
+        s.compose.to = TextEdit::new("");
+        s.send_compose();
+        assert!(s.compose.error.as_deref().is_some_and(|e| e.contains("recipient")));
+        s.compose.subject = TextEdit::new("Line\nbreak");
+        s.compose.to = TextEdit::new("bob@example.com");
+        s.send_compose();
+        assert!(s.compose.error.as_deref().is_some_and(|e| e.contains("Subject")));
+
+        s.compose.subject = TextEdit::new("Hello Bob");
+        s.compose.cc = TextEdit::new("Carol <carol@example.org>");
+        s.compose.body = TextEdit::new("Hi!\nSee you.");
+        s.send_compose();
+        assert!(!s.compose.open, "closed on success");
+        assert_eq!(s.sent_note, Some(None));
+        assert_eq!(s.accounts[0].stats.sent, 1);
+        s.set_prefs(|p| p.view = View::Sent);
+        assert_eq!(s.rows.len(), 1);
+        assert_eq!((s.rows[0].subject.as_str(), s.rows[0].to_addr.as_str()), ("Hello Bob", "bob@example.com"));
+        s.open_message(s.rows[0].id);
+        let d = s.open.as_ref().unwrap();
+        assert!(!d.file_missing && d.uid.starts_with("local-") && d.body.contains("See you."));
+        assert!(d.raw.contains("Cc: carol@example.org"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn compose_cannot_be_closed_while_sending() {
+        let (mut s, _) = offline_state("sending");
+        s.open_compose();
+        s.compose.sending = true;
+        s.close_compose();
+        assert!(s.compose.open);
+        s.finish_send(s.accounts[0].cfg.id, Err("Login failed: AUTH: 535 bad credentials".into()));
+        assert!(s.compose.open && !s.compose.sending);
+        assert_eq!(s.compose.error.as_deref(), Some("Login failed: AUTH: 535 bad credentials"));
+        s.close_compose();
+        assert!(!s.compose.open);
+    }
+
+    #[test]
+    fn the_add_form_outgoing_server_follows_the_incoming_one_until_edited() {
+        let mut s = State::new(db::memory_location(), None);
+        s.choose(Provider::Imap);
+        s.form.host = TextEdit::new("imap.x.com");
+        assert!(s.follow_smtp_host());
+        assert_eq!(&*s.form.smtp_host.text, "smtp.x.com");
+        s.form.host = TextEdit::new("imap.y.com");
+        s.follow_smtp_host();
+        assert_eq!(&*s.form.smtp_host.text, "smtp.y.com");
+        s.form.smtp_host = TextEdit::new("out.y.com");
+        s.form.host = TextEdit::new("imap.z.com");
+        assert!(!s.follow_smtp_host(), "an edited server is kept");
+        assert_eq!(&*s.form.smtp_host.text, "out.y.com");
+        // The security choice moves a default port along, not a custom one.
+        s.set_form_security(Security::StartTls);
+        assert_eq!(&*s.form.smtp_port.text, "587");
+        s.form.smtp_port = TextEdit::new("2525");
+        s.set_form_security(Security::Tls);
+        assert_eq!(&*s.form.smtp_port.text, "2525");
+        // Google is fixed and never follows.
+        s.choose(Provider::Google);
+        assert!(!s.follow_smtp_host());
+    }
+
+    #[test]
+    fn settings_accounts_validates_and_saves_the_outgoing_server() {
+        let (mut s, _) = offline_state("smtp-settings");
+        s.open_prefs();
+        assert_eq!(s.smtp_edits.len(), 1);
+        assert_eq!(&*s.smtp_edits[0].host.text, "smtp.example.net");
+        s.smtp_edits[0].host = TextEdit::new("");
+        s.save_smtp(0);
+        assert!(matches!(&s.smtp_edits[0].msg, Some(Err(_))));
+        s.smtp_edits[0].host = TextEdit::new("mail.example.net");
+        s.smtp_edits[0].port = TextEdit::new("0");
+        s.save_smtp(0);
+        assert!(matches!(&s.smtp_edits[0].msg, Some(Err(_))));
+        s.set_smtp_security(0, Security::StartTls);
+        s.smtp_edits[0].port = TextEdit::new("587");
+        s.save_smtp(0);
+        assert!(matches!(&s.smtp_edits[0].msg, Some(Ok(_))));
+        let cfg = &s.accounts[0].cfg;
+        assert_eq!((cfg.smtp_host.as_str(), cfg.smtp_port, cfg.smtp_security), ("mail.example.net", 587, Security::StartTls));
+    }
+
     /// Applying any scene to a state on a real database file leaves the file's rows alone.
     #[test]
     fn scenes_never_touch_a_file_database() {
