@@ -300,6 +300,10 @@ pub struct State {
     drawer: bool,
     /// The local day the list's row times were drawn on; a new day bumps `version`.
     day: i64,
+    /// The UTC hour `utc_offset` was last read in; it is re-read each hour for DST changes.
+    offset_hour: i64,
+    /// The last view was the narrow layout, where the drawer can be shown.
+    narrow: std::cell::Cell<bool>,
     /// Seconds to add to a UTC time for local time.
     utc_offset: i64,
     /// Debounce counters for the stats job, per account.
@@ -353,6 +357,8 @@ impl State {
             show_settings: false,
             drawer: false,
             day: 0,
+            offset_hour: 0,
+            narrow: std::cell::Cell::new(false),
             utc_offset: 0,
             stats_gen: HashMap::new(),
             scene: false,
@@ -382,6 +388,11 @@ impl State {
 
     fn report<T>(&mut self, r: db::Result<T>) -> Option<T> {
         r.map_err(|e| self.notice = Some(format!("Database error: {e}"))).ok()
+    }
+
+    /// The drawer is open and drawn (only the narrow layout draws it).
+    fn drawer_shown(&self) -> bool {
+        self.drawer && self.narrow.get()
     }
 
     fn selected_id(&self) -> Option<i64> {
@@ -910,14 +921,28 @@ impl State {
 /// redraws the rows at local midnight so "HH:mm today" times don't go stale.
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    // A drawer left open when the window widened is closed, not shown again later.
+    if s.drawer && !s.narrow.get() {
+        s.drawer = false;
+        changed = true;
+    }
     let wall = unix_now();
+    if wall.div_euclid(3600) != s.offset_hour {
+        s.offset_hour = wall.div_euclid(3600);
+        if let Some(offset) = s.db.as_ref().and_then(|c| db::utc_offset(c).ok()).filter(|&o| o != s.utc_offset) {
+            s.utc_offset = offset;
+            s.version += 1;
+            changed = true;
+        }
+    }
     let today = local_day(wall, s.utc_offset);
     if today != s.day {
         s.day = today;
         s.version += 1;
         changed = true;
     }
-    tx.wake_after(Duration::from_secs(secs_to_midnight(wall, s.utc_offset) as u64));
+    let next = secs_to_midnight(wall, s.utc_offset).min(3600 - wall.rem_euclid(3600));
+    tx.wake_after(Duration::from_secs(next as u64));
     if *s.search.text != *s.search_seen {
         s.search_seen = s.search.text.to_string();
         s.search_due = Some(now + 0.15);
@@ -960,7 +985,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus("search", true);
         return true;
     }
-    if tx.text_focused() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || s.form.open || s.show_source || s.show_settings || s.drawer {
+    if tx.text_focused() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || s.form.open || s.show_source || s.show_settings || s.drawer_shown() {
         return false;
     }
     match &ev.key {
@@ -989,7 +1014,7 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key != Key::Escape || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
         return false;
     }
-    if s.form.open || s.show_settings || s.show_source || s.drawer {
+    if s.form.open || s.show_settings || s.show_source || s.drawer_shown() {
         return false;
     }
     if !s.search.text.is_empty() || !s.applied_search.is_empty() {
@@ -1244,6 +1269,16 @@ mod tests {
         assert_eq!(fmt_list_time(now - 37_800, now, 9 * 3600), "08:30");
         assert_eq!(fmt_full_time(now, 0), "Thu, Dec 3, 2026 10:00");
         assert_eq!(fmt_clock(now + 600, 9 * 3600), "19:10");
+    }
+
+    #[test]
+    fn drawer_counts_only_in_the_narrow_layout() {
+        let mut s = State::new(db::memory_location(), None);
+        s.drawer = true;
+        s.narrow.set(true);
+        assert!(s.drawer_shown());
+        s.narrow.set(false);
+        assert!(!s.drawer_shown(), "a drawer flag left from the narrow layout must not block keys");
     }
 
     #[test]

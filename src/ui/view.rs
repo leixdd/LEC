@@ -566,6 +566,7 @@ fn add_dialog(s: &State, p: &Pal) -> El {
 pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = Pal { top: cx.chrome_insets().height, ..Pal::new(&s.prefs.accent) };
     let narrow = cx.window_size().0 < 900.0;
+    s.narrow.set(narrow);
     let mut main = row().w_full().h_full().fill(p.bg);
     main = if narrow { main.child(rail(s, &p)) } else { main.child(sidebar(s, &p)) };
     main = main
