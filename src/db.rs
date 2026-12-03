@@ -187,12 +187,13 @@ struct JsonAccount {
     total: Option<i64>,
 }
 
-/// One-off import: when the accounts table is empty and `json` exists, copies its accounts
-/// (with their last sync and server total) into the database. The file is left in place.
-/// Returns how many accounts were imported.
+/// Imports the accounts in `json` (with their last sync and server total) until one import
+/// has succeeded; that is recorded as the `accounts_json_imported` setting, so a failed
+/// import is retried at the next launch. Accounts already present (same email and protocol)
+/// are skipped. The file is left in place. Returns how many accounts were added.
 pub fn import_accounts_json(conn: &Connection, json: &Path) -> std::result::Result<usize, String> {
-    let count: i64 = conn.query_row("SELECT count(*) FROM accounts", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-    if count > 0 || !json.is_file() {
+    const DONE: &str = "accounts_json_imported";
+    if get_setting(conn, DONE).map_err(|e| e.to_string())?.is_some() || !json.is_file() {
         return Ok(0);
     }
     let bytes = std::fs::read(json).map_err(|e| format!("Could not read {}: {e}", json.display()))?;
@@ -213,7 +214,7 @@ pub fn import_accounts_json(conn: &Connection, json: &Path) -> std::result::Resu
         };
         let id = match insert_account(&tx, &a) {
             Ok(id) => id,
-            // A second entry for the same email and protocol: keep the first.
+            // Already there (an earlier entry, or an account the user added): keep it.
             Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => continue,
             Err(e) => return Err(e.to_string()),
         };
@@ -221,6 +222,7 @@ pub fn import_accounts_json(conn: &Connection, json: &Path) -> std::result::Resu
             .map_err(|e| e.to_string())?;
         n += 1;
     }
+    set_setting(&tx, DONE, "1").map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(n)
 }
@@ -288,6 +290,8 @@ pub fn insert_message(conn: &Connection, account: i64, uid: &str, path: &Path, r
     insert_derived(conn, account, uid, path, &derive::derive(raw, now()))
 }
 
+const RECONCILE_BATCH: usize = 200;
+
 /// Imports every `.eml` in the account's folder that has no row yet (first migration, or a
 /// crash between saving a file and inserting it). Files are only read. Returns how many
 /// files were parsed; each gets a row (hidden when it duplicates another message), so a
@@ -298,15 +302,23 @@ pub fn reconcile(conn: &Connection, a: &Account) -> Result<usize> {
         let mut st = conn.prepare("SELECT path FROM messages")?;
         st.query_map([], |r| r.get(0))?.collect::<Result<_>>()?
     };
+    let new: Vec<(PathBuf, String)> = dir
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !known.contains(p.to_string_lossy().as_ref()))
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).and_then(crate::uid_from_file_name).map(|uid| (p, uid)))
+        .collect();
+    // One transaction per batch: fast for thousands of files, without holding the write lock
+    // (and blocking the UI's read/star writes) for the whole import.
     let mut parsed = 0;
-    for path in dir.flatten().map(|e| e.path()) {
-        let Some(uid) = path.file_name().and_then(|n| n.to_str()).and_then(crate::uid_from_file_name) else { continue };
-        if known.contains(path.to_string_lossy().as_ref()) {
-            continue;
+    for batch in new.chunks(RECONCILE_BATCH) {
+        let tx = conn.unchecked_transaction()?;
+        for (path, uid) in batch {
+            let Ok(raw) = std::fs::read(path) else { continue };
+            insert_message(&tx, a.id, uid, path, &raw)?;
+            parsed += 1;
         }
-        let Ok(raw) = std::fs::read(&path) else { continue };
-        insert_message(conn, a.id, &uid, &path, &raw)?;
-        parsed += 1;
+        tx.commit()?;
     }
     Ok(parsed)
 }

@@ -123,6 +123,28 @@ fn a_broken_accounts_json_is_an_error_not_an_empty_start() {
 }
 
 #[test]
+fn a_failed_import_is_retried_without_duplicating_accounts() {
+    let s = Scratch::new("retry");
+    let json = s.0.join("accounts.json");
+    fs::write(&json, "{ broken").unwrap();
+    let conn = s.db();
+    assert!(db::import_accounts_json(&conn, &json).is_err());
+    assert_eq!(db::get_setting(&conn, "accounts_json_imported").unwrap(), None);
+    // Meanwhile the user adds one of the accounts by hand.
+    db::insert_account(&conn, &account("me@work.example", Protocol::Imap, &s.0)).unwrap();
+    fs::write(
+        &json,
+        r#"[{"name":"Work","email":"ME@work.example","protocol":"Imap","host":"h","port":993,"username":"u","folder":"/tmp/w"},
+            {"name":"Home","email":"me@home.example","protocol":"Pop3","host":"h","port":995,"username":"u","folder":"/tmp/h"}]"#,
+    )
+    .unwrap();
+    assert_eq!(db::import_accounts_json(&conn, &json).unwrap(), 1, "only the missing account is added");
+    assert_eq!(db::accounts(&conn).unwrap().len(), 2);
+    assert_eq!(db::get_setting(&conn, "accounts_json_imported").unwrap().as_deref(), Some("1"));
+    assert_eq!(db::import_accounts_json(&conn, &json).unwrap(), 0, "not imported again after a success");
+}
+
+#[test]
 fn email_and_protocol_are_unique_ignoring_case() {
     let s = Scratch::new("unique");
     let conn = s.db();

@@ -93,42 +93,62 @@ pub struct State {
     utc_offset: i64,
     /// Debounce counters for the stats job, per account.
     stats_gen: HashMap<i64, u64>,
+    /// Showing a scene: its data is fake, so nothing is fetched.
+    scene: bool,
     form: Form,
 }
 
+/// Whether this run asks for a `--scene` (rune applies scenes to windowed runs too).
+fn scene_requested() -> bool {
+    std::env::args().any(|a| a == "--scene" || a.starts_with("--scene="))
+}
+
 fn init() -> State {
-    let loc = db::default_location();
-    let mut s = State {
-        handle: None,
-        loc,
-        db: None,
-        notice: None,
-        accounts: Vec::new(),
-        selected: None,
-        rows: Vec::new(),
-        total: 0,
-        open: None,
-        utc_offset: 0,
-        stats_gen: HashMap::new(),
-        form: Form::default(),
-    };
-    match db::open(&s.loc) {
-        Ok(conn) => {
-            // Headless runs never read the user's real accounts.json.
-            if !rune::is_headless()
-                && let Err(e) = db::import_accounts_json(&conn, &config_path())
-            {
-                s.notice = Some(format!("Could not import accounts.json: {e}"));
-            }
-            s.utc_offset = db::utc_offset(&conn).unwrap_or(0);
-            s.db = Some(conn);
-            s.reload_accounts();
-            s.selected = (!s.accounts.is_empty()).then_some(0);
-            s.reload_rows();
-        }
-        Err(e) => s.notice = Some(format!("Could not open the mail database ({}): {e}", s.loc)),
-    }
+    // A scene never opens the real database or imports accounts.json.
+    let scene = scene_requested();
+    let loc = if scene && std::env::var_os("LOCAL_EMAIL_CLIENT_DB").is_none() { db::memory_location() } else { db::default_location() };
+    // Headless runs never read the user's real accounts.json.
+    let import = !scene && !rune::is_headless();
+    let mut s = State::new(loc, import.then(config_path).as_deref());
+    s.scene = scene;
     s
+}
+
+impl State {
+    /// A state on the database at `loc`, importing accounts from `json` when given.
+    fn new(loc: Location, json: Option<&std::path::Path>) -> State {
+        let mut s = State {
+            handle: None,
+            loc,
+            db: None,
+            notice: None,
+            accounts: Vec::new(),
+            selected: None,
+            rows: Vec::new(),
+            total: 0,
+            open: None,
+            utc_offset: 0,
+            stats_gen: HashMap::new(),
+            scene: false,
+            form: Form::default(),
+        };
+        match db::open(&s.loc) {
+            Ok(conn) => {
+                if let Some(json) = json
+                    && let Err(e) = db::import_accounts_json(&conn, json)
+                {
+                    s.notice = Some(format!("Could not import accounts.json: {e}"));
+                }
+                s.utc_offset = db::utc_offset(&conn).unwrap_or(0);
+                s.db = Some(conn);
+                s.reload_accounts();
+                s.selected = (!s.accounts.is_empty()).then_some(0);
+                s.reload_rows();
+            }
+            Err(e) => s.notice = Some(format!("Could not open the mail database ({}): {e}", s.loc)),
+        }
+        s
+    }
 }
 
 impl State {
@@ -236,8 +256,8 @@ impl State {
     /// Imports any `.eml` without a row, then fetches account `i` on a background thread.
     /// `password` is used directly when given (a just-added account), else read from the keychain.
     fn start_fetch(&mut self, i: usize, password: Option<String>) {
-        // Headless runs never go to the network.
-        if rune::is_headless() {
+        // Headless runs and scenes never go to the network.
+        if rune::is_headless() || self.scene {
             return;
         }
         let Some(h) = self.handle.clone() else { return };
@@ -261,15 +281,20 @@ impl State {
                 Ok(c) => c,
                 Err(e) => return h.update(move |s, _| s.fetch_done(id, Err(format!("Could not open the mail database: {e}")))),
             };
-            if db::reconcile(&conn, &acct).is_ok_and(|n| n > 0) {
-                db::refresh_stats(&conn, id).ok();
-                h.update(move |s, _| {
-                    s.reload_stats();
-                    refresh(s);
-                });
+            // A failed import of existing files is reported, but the fetch still runs.
+            let mut store_error = None;
+            match db::reconcile(&conn, &acct) {
+                Ok(0) => {}
+                Ok(_) => {
+                    db::refresh_stats(&conn, id).ok();
+                    h.update(move |s, _| {
+                        s.reload_stats();
+                        refresh(s);
+                    });
+                }
+                Err(e) => store_error = Some(format!("Could not import existing .eml files: {e}")),
             }
             let mut total = None;
-            let mut insert_error = None;
             let res = password.map_or_else(|| load_password(&acct), Ok).and_then(|pw| {
                 // Already downloaded: a row (even a deleted one) or a file.
                 let skip = |uid: &str| db::has_uid(&conn, id, uid).unwrap_or(false) || is_downloaded(&acct.folder, uid);
@@ -285,12 +310,12 @@ impl State {
                     Event::Saved { uid, path, raw } => match db::insert_message(&conn, id, &uid, &path, &raw) {
                         Ok(_) => h.update(move |s, _| refresh(s)),
                         Err(e) => {
-                            insert_error.get_or_insert(format!("Could not store a message: {e}"));
+                            store_error.get_or_insert(format!("Could not store a message: {e}"));
                         }
                     },
                 })
             });
-            let res = res.and_then(|()| insert_error.map_or(Ok(()), Err));
+            let res = res.and_then(|()| store_error.map_or(Ok(()), Err));
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
             let saved = db::set_sync_result(&conn, id, total, res.is_ok().then_some(now), res.as_ref().err().map(String::as_str))
                 .and_then(|()| db::refresh_stats(&conn, id));
@@ -682,8 +707,24 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 // ---------- Scenes (no network) ----------
 
-/// Empties the (in-memory, headless) database and the view.
+/// Moves the state onto a fresh in-memory database before a scene writes its fake data, so
+/// a scene never changes the real one (rune applies `--scene` to windowed runs too). A
+/// database chosen with `LOCAL_EMAIL_CLIENT_DB` is kept.
+fn scene_db(s: &mut State) {
+    s.scene = true;
+    let memory = s.loc.starts_with("file:") && s.loc.contains("mode=memory");
+    let chosen = std::env::var_os("LOCAL_EMAIL_CLIENT_DB").is_some_and(|p| p.to_string_lossy() == s.loc);
+    if !memory && !chosen {
+        s.loc = db::memory_location();
+        s.db = None;
+        let res = db::open(&s.loc);
+        s.db = s.report(res);
+    }
+}
+
+/// Empties the scene database and the view.
 fn scene_empty(s: &mut State) {
+    scene_db(s);
     if let Some(conn) = &s.db {
         let res = conn.execute_batch("DELETE FROM messages; DELETE FROM account_stats; DELETE FROM accounts;");
         s.report(res);
@@ -752,10 +793,16 @@ fn scene_add_dialog_pop(s: &mut State) {
     s.choose(Provider::Pop);
 }
 
+/// Every scene starts with [`scene_empty`], which moves onto an in-memory database.
+type Scene = (&'static str, fn(&mut State));
+
+const SCENES: &[Scene] =
+    &[("empty", scene_empty), ("two-accounts", scene_two_accounts), ("add-dialog-tiles", scene_add_dialog_tiles), ("add-dialog-pop", scene_add_dialog_pop)];
+
 /// The app, ready to `run()` or drive headless.
 pub fn app() -> App<State> {
     let spec = AppSpec {
-        scenes: &[("empty", scene_empty), ("two-accounts", scene_two_accounts), ("add-dialog-tiles", scene_add_dialog_tiles), ("add-dialog-pop", scene_add_dialog_pop)],
+        scenes: SCENES,
         min_size: Some((900.0, 520.0)),
         ..AppSpec::new("Local Email Client", (1200.0, 760.0), init, view)
     };
@@ -774,4 +821,51 @@ pub fn app() -> App<State> {
             }
         });
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Applying any scene to a state on a real database file leaves the file's rows alone.
+    #[test]
+    fn scenes_never_touch_a_file_database() {
+        let dir = std::env::temp_dir().join(format!("lec-scene-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mail.db").to_string_lossy().into_owned();
+        {
+            let conn = db::open(&file).unwrap();
+            let a = Account {
+                id: 0,
+                name: "Real".into(),
+                email: "real@example.com".into(),
+                protocol: Protocol::Imap,
+                host: "imap.example.com".into(),
+                port: 993,
+                username: "real@example.com".into(),
+                folder: dir.join("mail"),
+                service: "svc".into(),
+            };
+            let id = db::insert_account(&conn, &a).unwrap();
+            let d = crate::Derived { message_id: "<real@x>".into(), subject: "Real mail".into(), ..Default::default() };
+            db::insert_derived(&conn, id, "1", &dir.join("mail/1.eml"), &d).unwrap();
+            db::set_starred(&conn, 1, true).unwrap();
+        }
+        let counts = || {
+            let conn = db::open(&file).unwrap();
+            let q = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+            (q("SELECT count(*) FROM accounts"), q("SELECT count(*) FROM messages"), q("SELECT count(*) FROM account_stats"), q("SELECT sum(starred) FROM messages"))
+        };
+        let before = counts();
+        assert_eq!(before, (1, 1, 1, 1));
+        for (name, scene) in SCENES {
+            let mut s = State::new(file.clone(), None);
+            assert_eq!(s.accounts.len(), 1, "the state starts on the file database");
+            scene(&mut s);
+            assert_ne!(s.loc, file, "scene {name} must move off the file database");
+            assert!(s.scene);
+            assert_eq!(counts(), before, "scene {name} changed the file database");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
