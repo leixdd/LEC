@@ -708,10 +708,11 @@ pub fn is_memory(loc: &str) -> bool {
     loc.starts_with("file:") && loc.contains("mode=memory")
 }
 
-/// Measures the database at `loc` and the volume it lives on. Opens its own connection, so it
-/// can run on any thread.
+/// Measures the database at `loc` and the volume it lives on. Opens its own read-only
+/// connection (no create, no migration, no pragma writes), so it can run on any thread and
+/// fails rather than creating a missing database.
 pub fn storage_info(loc: &str) -> Result<StorageInfo> {
-    let conn = open(loc)?;
+    let conn = Connection::open_with_flags(loc, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)?;
     let pragma = |name: &str| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0)).map(|v| v.max(0) as u64);
     let mut info = StorageInfo {
         page_size: pragma("page_size")?,

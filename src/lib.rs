@@ -88,7 +88,6 @@ fn fmt_date(d: &mail_parser::DateTime) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", d.year, d.month, d.day, d.hour, d.minute)
 }
 
-/// Formats a Unix time as `YYYY-MM-DD HH:MM UTC`.
 /// A byte count in decimal units, as Finder shows sizes: `999 B`, `1.0 KB`, `12.3 MB`, `494.4 GB`.
 pub fn fmt_bytes(n: u64) -> String {
     if n < 1000 {
@@ -106,6 +105,7 @@ pub fn fmt_bytes(n: u64) -> String {
     format!("{:.1} TB", n as f64 / div)
 }
 
+/// Formats a Unix time as `YYYY-MM-DD HH:MM UTC`.
 pub fn fmt_unix(secs: i64) -> String {
     format!("{} UTC", fmt_date(&mail_parser::DateTime::from_timestamp(secs)))
 }

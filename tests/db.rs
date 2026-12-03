@@ -457,3 +457,13 @@ fn storage_info_on_memory_has_no_file_but_counts_pages() {
     assert_eq!(info.file_bytes(), 0);
     assert!(info.page_count > 0 && info.used() <= info.allocated());
 }
+
+#[test]
+fn storage_info_never_creates_a_missing_database() {
+    let dir = Scratch::new("storage-missing");
+    let parent = dir.0.join("absent");
+    let path = parent.join("mail.db");
+    assert!(db::storage_info(path.to_str().unwrap()).is_err());
+    assert!(!path.exists(), "the database file must not be created");
+    assert!(!parent.exists(), "its folder must not be created");
+}
