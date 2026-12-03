@@ -253,10 +253,24 @@ fn connect(host: &str, port: u16) -> Result<Tls, String> {
     Ok(BufReader::new(rustls::StreamOwned::new(conn, tcp)))
 }
 
-fn read_line(s: &mut Tls) -> Result<Vec<u8>, String> {
+/// Longest server line accepted, line ending included (1 MB).
+pub const MAX_LINE: usize = 1024 * 1024;
+/// Largest single server response accepted: one POP3 multi-line reply, or one IMAP response
+/// with all its lines and literals together (100 MB).
+pub const MAX_RESPONSE: usize = 100 * 1024 * 1024;
+/// The error every size cap returns; the fetch stops with it.
+pub const OVERSIZED: &str = "Server sent an oversized response";
+
+fn read_line(s: &mut impl BufRead) -> Result<Vec<u8>, String> {
+    read_line_max(s, MAX_LINE)
+}
+
+/// One line of at most `max` bytes, ending included. Never buffers more than `max + 1` bytes.
+pub fn read_line_max<R: BufRead + ?Sized>(s: &mut R, max: usize) -> Result<Vec<u8>, String> {
     let mut line = Vec::new();
-    match s.read_until(b'\n', &mut line) {
+    match s.take(max as u64 + 1).read_until(b'\n', &mut line) {
         Ok(0) => Err("Connection closed by server".into()),
+        Ok(_) if line.len() > max => Err(format!("{OVERSIZED} (a line over {max} bytes)")),
         Ok(_) => Ok(line),
         Err(e) => Err(format!("Read failed: {e}")),
     }
@@ -294,10 +308,18 @@ fn pop3_ok(s: &mut Tls, what: &str) -> Result<String, String> {
     if line.starts_with("+OK") { Ok(line) } else { Err(format!("{what}: {line}")) }
 }
 
-fn pop3_multi(s: &mut Tls) -> Result<Vec<u8>, String> {
+fn pop3_multi(s: &mut impl BufRead) -> Result<Vec<u8>, String> {
+    pop3_multi_max(s, MAX_LINE, MAX_RESPONSE)
+}
+
+/// A POP3 multi-line reply up to and including the lone `.` line, at most `max` bytes in all.
+pub fn pop3_multi_max(s: &mut impl BufRead, max_line: usize, max: usize) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     loop {
-        let line = read_line(s)?;
+        let line = read_line_max(s, max_line)?;
+        if body.len() + line.len() > max {
+            return Err(format!("{OVERSIZED} (a message over {max} bytes)"));
+        }
         let end = line == b".\r\n" || line == b".\n";
         body.extend_from_slice(&line);
         if end {
@@ -348,23 +370,55 @@ pub fn literal_len(line: &str) -> Result<Option<usize>, String> {
     }
     match n.parse::<usize>() {
         Ok(n) if n <= MAX_LITERAL => Ok(Some(n)),
-        _ => Err(format!("Server sent an oversized literal {{{n}}} (limit {MAX_LITERAL} bytes)")),
+        _ => Err(format!("{OVERSIZED} (a literal of {n} bytes, limit {MAX_LITERAL})")),
     }
 }
 
+/// Longest line accepted in the `UID SEARCH` response, which lists every UID on one line
+/// (about 7 bytes each, so 1 MB is only ~150k messages): the whole-response cap.
+pub const MAX_SEARCH_LINE: usize = MAX_RESPONSE;
+
 fn imap_cmd(s: &mut Tls, tag: &mut u32, cmd: &str) -> Result<ImapResp, String> {
+    imap_cmd_max(s, tag, cmd, MAX_LINE)
+}
+
+/// [`imap_cmd`] with lines of up to `max_line` bytes.
+fn imap_cmd_max(s: &mut Tls, tag: &mut u32, cmd: &str, max_line: usize) -> Result<ImapResp, String> {
     *tag += 1;
     let t = format!("a{tag}");
     send(s, &format!("{t} {cmd}"))?;
+    imap_read(s, &t, cmd, max_line, MAX_RESPONSE)
+}
+
+/// Reads the response to the command tagged `t`: at most `max` bytes of lines and literals
+/// together, each line at most `max_line`. A literal is read only once it fits the budget.
+fn imap_read(s: &mut impl BufRead, t: &str, cmd: &str, max_line: usize, max: usize) -> Result<ImapResp, String> {
     let mut resp = ImapResp { lines: Vec::new(), literals: Vec::new() };
+    let mut total = 0usize;
+    let next_line = |s: &mut dyn BufRead, total: &mut usize| -> Result<String, String> {
+        let line = read_line_max(&mut *s, max_line)?;
+        *total += line.len();
+        if *total > max {
+            return Err(format!("{OVERSIZED} (a response over {max} bytes)"));
+        }
+        Ok(String::from_utf8_lossy(&line).into_owned())
+    };
     loop {
-        let mut line = String::from_utf8_lossy(&read_line(s)?).into_owned();
+        let mut line = next_line(s, &mut total)?;
         // A line ending `{N}` is followed by N literal bytes, then the rest of the line.
         while let Some(n) = literal_len(&line)? {
-            let mut lit = vec![0; n];
-            s.read_exact(&mut lit).map_err(|e| format!("Read failed: {e}"))?;
+            total += n;
+            if total > max {
+                return Err(format!("{OVERSIZED} (a response over {max} bytes)"));
+            }
+            let mut lit = Vec::with_capacity(n.min(MAX_LINE));
+            match s.take(n as u64).read_to_end(&mut lit) {
+                Ok(got) if got == n => {}
+                Ok(_) => return Err("Connection closed by server".into()),
+                Err(e) => return Err(format!("Read failed: {e}")),
+            }
             resp.literals.push(lit);
-            line = format!("{} {}", line.trim_end(), String::from_utf8_lossy(&read_line(s)?));
+            line = format!("{} {}", line.trim_end(), next_line(s, &mut total)?);
         }
         if let Some(status) = line.strip_prefix(&format!("{t} ")) {
             let status = status.trim_end();
@@ -387,7 +441,7 @@ fn imap(s: &mut Tls, acct: &Account, password: &str, skip: &dyn Fn(&str) -> bool
     let mut tag = 0;
     imap_cmd(s, &mut tag, &format!("LOGIN {} {}", imap_quote(&acct.username), imap_quote(password))).map_err(|e| format!("Login failed: {e}"))?;
     imap_cmd(s, &mut tag, "SELECT INBOX")?;
-    let search = imap_cmd(s, &mut tag, "UID SEARCH ALL")?;
+    let search = imap_cmd_max(s, &mut tag, "UID SEARCH ALL", MAX_SEARCH_LINE)?;
     let uids: Vec<u32> = search
         .lines
         .iter()
@@ -412,6 +466,83 @@ fn imap(s: &mut Tls, acct: &Account, password: &str, skip: &dyn Fn(&str) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Endless copies of `pat`: a server that never stops sending, without allocating it.
+    struct Endless(&'static [u8], usize);
+    impl Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut n = 0;
+            while n < buf.len() {
+                buf[n] = self.0[self.1 % self.0.len()];
+                self.1 += 1;
+                n += 1;
+            }
+            Ok(n)
+        }
+    }
+
+    fn oversized<T>(r: Result<T, String>) -> bool {
+        r.is_err_and(|e| e.starts_with(OVERSIZED))
+    }
+
+    #[test]
+    fn line_cap_allows_the_limit_and_refuses_one_more() {
+        let line = b"abcdefg\r\n"; // 9 bytes
+        assert_eq!(read_line_max(&mut io::Cursor::new(line), 9).unwrap(), line);
+        assert!(oversized(read_line_max(&mut io::Cursor::new(line), 8)));
+        // A line that never ends stops at the real 1 MB cap.
+        let mut endless = BufReader::new(io::repeat(b'x'));
+        assert!(oversized(read_line(&mut endless)));
+        let mut exact = io::Cursor::new([vec![b'x'; MAX_LINE - 1], vec![b'\n']].concat());
+        assert_eq!(read_line(&mut exact).unwrap().len(), MAX_LINE);
+        // A short line with no newline before the connection closes is returned as is.
+        let mut cut = io::Cursor::new(b"+OK".to_vec());
+        assert_eq!(read_line(&mut cut).unwrap(), b"+OK");
+        assert!(read_line(&mut cut).is_err_and(|e| e.contains("closed")));
+    }
+
+    #[test]
+    fn pop3_reply_cap_counts_every_line() {
+        let reply = b"abc\r\nabc\r\nabc\r\n.\r\n"; // 18 bytes
+        assert_eq!(pop3_multi_max(&mut io::Cursor::new(reply), 100, 18).unwrap(), reply);
+        assert!(oversized(pop3_multi_max(&mut io::Cursor::new(reply), 100, 17)));
+        // A body that never sends the closing "." stops at the cap.
+        let mut endless = BufReader::new(Endless(b"abc\r\n", 0));
+        assert!(oversized(pop3_multi_max(&mut endless, 100, 10_000)));
+        // One that ends early is a closed connection, not a partial message.
+        let mut cut = io::Cursor::new(b"abc\r\nabc\r\n".to_vec());
+        assert!(pop3_multi_max(&mut cut, 100, 10_000).is_err_and(|e| e.contains("closed")));
+    }
+
+    #[test]
+    fn imap_response_cap_counts_all_literals_together() {
+        let one = [b"* 1 FETCH (BODY[] {400}\r\n".as_slice(), &[b'x'; 400], b")\r\n"].concat();
+        let resp = [one.clone(), one.clone(), one, b"a1 OK done\r\n".to_vec()].concat();
+        let ok = imap_read(&mut io::Cursor::new(&resp), "a1", "FETCH", 100, resp.len()).unwrap();
+        assert_eq!(ok.literals.len(), 3);
+        assert!(oversized(imap_read(&mut io::Cursor::new(&resp), "a1", "FETCH", 100, resp.len() - 1)));
+        // Each literal is far under the cap; three together are not.
+        assert!(oversized(imap_read(&mut io::Cursor::new(&resp), "a1", "FETCH", 100, 1000)));
+        // With the real caps a {MAX_LITERAL} literal plus its line is over 100 MB: refused
+        // before a byte of it is read or allocated.
+        let big = format!("* 1 FETCH (BODY[] {{{MAX_LITERAL}}}\r\n");
+        assert!(oversized(imap_read(&mut io::Cursor::new(big.as_bytes()), "a1", "FETCH", MAX_LINE, MAX_RESPONSE)));
+        // Endless untagged lines stop at the cap too.
+        let mut flood = BufReader::new(Endless(b"* 1 EXISTS\r\n", 0));
+        assert!(oversized(imap_read(&mut flood, "a1", "FETCH", 100, 10_000)));
+    }
+
+    #[test]
+    fn a_large_search_line_passes_but_other_long_lines_do_not() {
+        // ~1.6 MB: 200k UIDs on one line, as a big INBOX answers UID SEARCH ALL.
+        let line = format!("* SEARCH{}\r\n", " 1234567".repeat(200_000));
+        assert!(line.len() > MAX_LINE);
+        let resp = format!("{line}a3 OK SEARCH completed\r\n");
+        let ok = imap_read(&mut io::Cursor::new(resp.as_bytes()), "a3", "UID", MAX_SEARCH_LINE, MAX_RESPONSE).unwrap();
+        assert_eq!(ok.lines[0].split_whitespace().count(), 200_002);
+        // Any other command keeps the 1 MB line cap.
+        assert!(oversized(imap_read(&mut io::Cursor::new(resp.as_bytes()), "a3", "SELECT", MAX_LINE, MAX_RESPONSE)));
+    }
 
     #[test]
     fn literal_len_parses_and_caps() {
