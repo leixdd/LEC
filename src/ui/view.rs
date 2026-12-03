@@ -240,8 +240,7 @@ fn list_header(s: &State, p: &Pal) -> El {
     let mut search = row().w_full().gap(6.0).child(
         text_input(&s.search, BODY).key("search").label("Search mail").placeholder("Search  (from: subject: has:code is:unread …)", p.muted).color(p.text)
             .grow(1.0).min_w(0.0).h(32.0).px(10.0).radius(7.0).fill(p.bg).border(1.0, p.line)
-            .on_edit(|s: &mut State| &mut s.search)
-            .on_escape(|s: &mut State, _| s.set_search("")),
+            .on_edit(|s: &mut State| &mut s.search),
     );
     if !s.search.text.is_empty() {
         search = search.child(el().key("search-clear").role("button").label("Clear search").size(32.0, 32.0).center().radius(7.0).hover(p.hover)

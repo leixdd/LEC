@@ -950,16 +950,28 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Down => s.step(1, tx),
         Key::Up => s.step(-1, tx),
         Key::Delete | Key::Backspace => s.delete_open(),
-        Key::Escape => {
-            if !s.search.text.is_empty() || !s.applied_search.is_empty() {
-                s.set_search("");
-            } else if s.open.is_some() {
-                s.open = None;
-            } else {
-                return false;
-            }
-        }
         _ => return false,
+    }
+    true
+}
+
+/// Escape, before any element sees it: clears the search, then the selection. An
+/// `El::on_escape` surface would swallow every Escape (rune closes on_escape surfaces before
+/// `on_key` runs), so this runs as the window-wide capture hook instead. Open modals and the
+/// drawer are left to rune, which closes them first.
+fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key != Key::Escape || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift {
+        return false;
+    }
+    if s.form.open || s.show_settings || s.show_source || s.drawer {
+        return false;
+    }
+    if !s.search.text.is_empty() || !s.applied_search.is_empty() {
+        s.set_search("");
+    } else if s.open.is_some() && !tx.text_focused() {
+        s.open = None;
+    } else {
+        return false;
     }
     true
 }
@@ -1130,7 +1142,7 @@ pub fn app() -> App<State> {
         on_key: Some(on_key),
         ..AppSpec::new("Local Email Client", (1280.0, 800.0), init, view::view)
     };
-    let app = App::new(spec);
+    let app = App::new(spec).on_key_capture(on_key_capture);
     let h = app.handle();
     app.on_ready(move |_| {
         let h2 = h.clone();
