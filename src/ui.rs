@@ -1671,6 +1671,12 @@ fn scene_compose(s: &mut State) {
     s.open_compose();
 }
 
+/// The redesign mailbox with Account settings open (read-only).
+fn scene_account_settings(s: &mut State) {
+    scene_redesign(s);
+    s.show_settings = true;
+}
+
 /// The redesign mailbox with Account settings open in edit mode.
 fn scene_account_edit(s: &mut State) {
     scene_redesign(s);
@@ -1688,6 +1694,7 @@ const SCENES: &[Scene] = &[
     ("add-dialog-pop", scene_add_dialog_pop),
     ("redesign", scene_redesign),
     ("compose", scene_compose),
+    ("account-settings", scene_account_settings),
     ("account-edit", scene_account_edit),
 ];
 

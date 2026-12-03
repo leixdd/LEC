@@ -499,7 +499,8 @@ fn panel(p: &Pal, key: &str, title: &str, w: f32, close_key: &str, close: fn(&mu
         .child(row().w_full().gap(8.0).child(p.t(title, HEAD).grow(1.0)).child(close_button(p, close_key, close)))
 }
 
-fn settings_dialog(s: &State, p: &Pal) -> Option<El> {
+/// `win_h` is the window height, which bounds the dialog.
+fn settings_dialog(s: &State, p: &Pal, win_h: f32) -> Option<El> {
     let a = s.account()?;
     let st = &a.stats;
     let error = a.error.as_ref().or(st.last_error.as_ref());
@@ -521,7 +522,7 @@ fn settings_dialog(s: &State, p: &Pal) -> Option<El> {
             .child(p.stat("detail-smtp", "Outgoing", format!("{}:{} ({})", a.cfg.smtp_host, a.cfg.smtp_port, a.cfg.smtp_security.label()), None))
             .child(p.stat("detail-username", "Username", a.cfg.username.clone(), None))
             .child(p.stat("detail-folder", "Folder", a.cfg.folder.display().to_string(), None));
-        return Some(settings_panel(p, body));
+        return Some(settings_panel(p, body, None, win_h));
     };
     use super::edit_field as f;
     body = body
@@ -562,23 +563,40 @@ fn settings_dialog(s: &State, p: &Pal) -> Option<El> {
                 });
             }))
             .child(p.m("New mail goes here. Mail already downloaded stays where it is.", SMALL).key("acct-folder-hint").wrap()));
+    // The error and the buttons stay below the scrolling body, always in view.
+    let mut footer = col().key("account-settings-footer").w_full().gap(8.0);
     if let Some(err) = &e.error {
-        body = body.child(text(err.clone()).key("acct-error").role("alert").font(BODY).color(if e.saving { p.muted } else { p.error }).wrap());
+        footer = footer.child(text(err.clone()).key("acct-error").role("alert").font(BODY).color(if e.saving { p.muted } else { p.error }).max_lines(3));
     }
     let save = p.button("btn-account-save", if e.saving { "Saving…" } else { "Save" }, !e.saving).px(18.0);
-    body = body.child(row().w_full().gap(8.0).child(el().grow(1.0))
+    footer = footer.child(row().w_full().gap(8.0).child(el().grow(1.0))
         .child(p.button("btn-account-cancel", "Cancel", false).disabled(e.saving).on_press(|s: &mut State| s.cancel_edit()))
         .child(if e.saving { save.disabled(true) } else { save.on_press_tx(|s: &mut State, tx| s.save_edit(Some(tx))) }));
-    Some(settings_panel(p, body))
+    Some(settings_panel(p, body, Some(footer), win_h))
 }
 
-/// The Account settings panel around `body`, scrolling when it is taller than the window.
-fn settings_panel(p: &Pal, body: El) -> El {
-    col().key("account-settings-dialog").role("dialog").label("Account settings").w(480.0).max_h(680.0).padding(20.0).gap(12.0).radius(12.0)
+/// Most of the window height the Account settings body may take before it scrolls: the
+/// window less the modal's padding (16 × 2), the panel's (20 × 2), its header (32) and the gap
+/// below it (12), the footer when there is one (up to 3 error lines, the buttons and gaps:
+/// 120), and a margin (24).
+fn settings_body_max(win_h: f32, footer: bool) -> f32 {
+    (win_h - 32.0 - 40.0 - 32.0 - 12.0 - if footer { 120.0 } else { 0.0 } - 24.0).max(120.0)
+}
+
+/// The Account settings panel: a header, `body`, then `footer`. The body's viewport has no
+/// `.grow()` (a grown viewport in this unbounded panel would get 0 pt): it takes its content's
+/// height, up to [`settings_body_max`], and scrolls beyond that.
+fn settings_panel(p: &Pal, body: El, footer: Option<El>, win_h: f32) -> El {
+    let max = settings_body_max(win_h, footer.is_some());
+    let mut panel = col().key("account-settings-dialog").role("dialog").label("Account settings").w(480.0).padding(20.0).gap(12.0).radius(12.0)
         .fill(p.side).border(1.0, p.line)
         .modal(true, |s: &mut State| s.dismiss_settings())
         .child(row().w_full().gap(8.0).child(p.t("Account settings", HEAD).grow(1.0)).child(close_button(p, "btn-settings-close", |s| s.close_settings())))
-        .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(body))
+        .child(col().key("account-settings-body").w_full().max_h(max).scroll(ScrollSpec { stick_bottom: false }).child(body));
+    if let Some(f) = footer {
+        panel = panel.child(f);
+    }
+    panel
 }
 
 fn source_dialog(s: &State, p: &Pal) -> Option<El> {
@@ -856,7 +874,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if s.prefs_open {
         Some(prefs_dialog(s, &p))
     } else if s.show_settings {
-        settings_dialog(s, &p)
+        settings_dialog(s, &p, cx.window_size().1)
     } else if s.show_source {
         source_dialog(s, &p)
     } else {
