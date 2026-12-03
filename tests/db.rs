@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use local_email_client::db::{self, DateRange, Query, Sort, View};
-use local_email_client::{Account, Derived, Protocol, is_downloaded, save_eml};
+use local_email_client::{Account, Derived, Protocol, Security, is_downloaded, save_eml};
 use rusqlite::Connection;
 
 struct Scratch(PathBuf);
@@ -40,6 +40,9 @@ fn account(email: &str, protocol: Protocol, folder: &Path) -> Account {
         username: email.into(),
         folder: folder.into(),
         service: Account::service_for(protocol, email, "imap.example.com", protocol.default_port()),
+        smtp_host: "smtp.example.com".into(),
+        smtp_port: 465,
+        smtp_security: Security::Tls,
     }
 }
 
@@ -73,7 +76,7 @@ fn schema_is_created_with_its_version_and_tables() {
     let s = Scratch::new("schema");
     let conn = s.db();
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
     for table in ["accounts", "account_stats", "messages", "settings"] {
         let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "missing table {table}");

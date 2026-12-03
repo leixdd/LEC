@@ -3,7 +3,8 @@
 use rune::tok::{Family, TextStyle};
 use rune::{Color, Cx, El, FileDialogOptions, GrowthSpec, ScrollSpec, TextEdit, col, el, row, text, text_input};
 
-use super::{DATES, Item, Provider, SECTIONS, SORTS, Section, State, VIEWS, fmt_clock, fmt_full_time, fmt_list_time, label_of, unix_now};
+use super::{DATES, Item, Provider, SECTIONS, SORTS, Section, SmtpEdit, State, VIEWS, fmt_clock, fmt_full_time, fmt_list_time, label_of, unix_now};
+use crate::Security;
 use crate::db::View;
 
 // ---------- Theme ----------
@@ -134,10 +135,12 @@ fn view_count(s: &State, v: View) -> Option<i64> {
         View::Codes => st.codes,
         View::Bounces => st.bounces,
         View::Attachments => st.attachments,
+        View::Sent => st.sent,
     })
 }
 
-const GLYPHS: [&str; 6] = ["▤", "●", "★", "#", "!", "@"];
+/// One per `VIEWS` entry, in order.
+const GLYPHS: [&str; 7] = ["▤", "➤", "●", "★", "#", "!", "@"];
 
 fn sidebar(s: &State, p: &Pal) -> El {
     let mut top = col().w_full().gap(14.0).padding(12.0);
@@ -158,6 +161,11 @@ fn sidebar(s: &State, p: &Pal) -> El {
         .on_press(|s: &mut State| s.open_dialog())
         .child(p.t("+", HEAD));
     top = top.child(row().w_full().gap(6.0).child(card.grow(1.0).min_w(0.0)).child(add));
+    let compose = p.button("btn-compose", "✎  Compose", true).w_full();
+    top = top.child(if s.account().is_some() { compose.on_press(|s: &mut State| s.open_compose()) } else { compose.disabled(true) });
+    if s.sent_note.is_some() {
+        top = top.child(text("Sent ✓").key("compose-sent").role("status").font(STRONG).color(hex("#5BD28C")).px(8.0));
+    }
 
     let mut boxes = col().w_full().gap(2.0).child(p.m("MAILBOXES", SECTION).px(8.0));
     for (i, (v, id, label)) in VIEWS.iter().copied().enumerate() {
@@ -247,6 +255,11 @@ fn rail(s: &State, p: &Pal) -> El {
         .child(el().key("btn-drawer").role("button").label("Show sidebar").size(36.0, 36.0).center().radius(8.0).hover(p.hover)
             .on_press(|s: &mut State| s.drawer = !s.drawer)
             .child(p.t("☰", HEAD)));
+    if s.account().is_some() {
+        r = r.child(el().key("rail-compose").role("button").label("Compose").size(36.0, 36.0).center().radius(8.0).fill(p.accent).hover(p.accent)
+            .on_press(|s: &mut State| s.open_compose())
+            .child(text("✎").font(BODY).color(p.on_accent)));
+    }
     for (i, (v, id, label)) in VIEWS.iter().copied().enumerate() {
         let on = s.prefs.view == v;
         r = r.child(el().key(format!("rail-{id}")).role("button").label(label).checked(on).size(36.0, 36.0).center().radius(8.0)
@@ -303,7 +316,12 @@ fn message_row(s: &State, p: &Pal, i: usize) -> El {
     let m = &s.rows[i];
     let id = m.id;
     let open = s.open.as_ref().is_some_and(|d| d.row.id == id);
-    let name = sender(&m.from_name, &m.from_addr);
+    // Sent mail shows who it went to.
+    let name = if s.prefs.view == View::Sent {
+        if m.to_addr.is_empty() { "To: (no recipient)".to_string() } else { format!("To: {}", m.to_addr) }
+    } else {
+        sender(&m.from_name, &m.from_addr)
+    };
     let (afg, abg) = if m.is_bounce { (p.warn, p.warn_bg) } else { (p.text, p.line) };
     let mut top = row().w_full().gap(6.0)
         .child(text(name.clone()).font(if m.read { BODY } else { STRONG }).color(p.text).truncate().grow(1.0).min_w(0.0));
@@ -403,7 +421,12 @@ fn reader(s: &State, p: &Pal) -> El {
 
     let name = sender(&m.from_name, &m.from_addr);
     let from = if m.from_name.is_empty() { m.from_addr.clone() } else { format!("{} <{}>", m.from_name, m.from_addr) };
-    let to = s.account().map_or(d.to_addr.clone(), |a| a.cfg.email.clone());
+    // Sent mail names its recipient; received mail was sent to this account.
+    let to = if d.folder == crate::db::SENT || d.to_addr.is_empty() && s.account().is_none() {
+        d.to_addr.clone()
+    } else {
+        s.account().map_or(d.to_addr.clone(), |a| a.cfg.email.clone())
+    };
     let (afg, abg) = if m.is_bounce { (p.warn, p.warn_bg) } else { (p.on_accent, p.accent) };
     let mut content = col().w_full().max_w(720.0).gap(16.0)
         .child(text(or_no_subject(&m.subject)).key("reader-subject").font(SUBJECT).color(p.text).wrap())
@@ -491,6 +514,7 @@ fn settings_dialog(s: &State, p: &Pal) -> Option<El> {
         .child(p.stat("detail-email", "Email", a.cfg.email.clone(), None))
         .child(p.stat("detail-protocol", "Protocol", a.cfg.protocol.name().into(), None))
         .child(p.stat("detail-server", "Server", format!("{}:{}", a.cfg.host, a.cfg.port), None))
+        .child(p.stat("detail-smtp", "Outgoing", format!("{}:{} ({})", a.cfg.smtp_host, a.cfg.smtp_port, a.cfg.smtp_security.label()), None))
         .child(p.stat("detail-username", "Username", a.cfg.username.clone(), None))
         .child(p.stat("detail-folder", "Folder", a.cfg.folder.display().to_string(), None)))
 }
@@ -553,11 +577,16 @@ fn add_dialog(s: &State, p: &Pal) -> El {
     if prov == Provider::Google {
         panel = panel
             .child(p.m("Create an app password at myaccount.google.com/apppasswords (needs 2-Step Verification).", SMALL).wrap())
-            .child(p.stat("google-server", "Server", "imap.gmail.com:993".into(), None));
+            .child(p.stat("google-server", "Server", "imap.gmail.com:993".into(), None))
+            .child(p.stat("google-smtp-server", "Outgoing", format!("{}:465", crate::GMAIL_SMTP), None));
     } else {
         panel = panel.child(p.m("INCOMING MAIL", SECTION)).child(row().w_full().gap(6.0)
             .child(col().grow(1.0).child(p.field("field-host", "Server", &f.host, |s| &mut s.form.host)))
             .child(col().w(80.0).child(p.field("field-port", "Port", &f.port, |s| &mut s.form.port))));
+        panel = panel.child(p.m("OUTGOING MAIL (SMTP)", SECTION)).child(row().w_full().gap(6.0)
+            .child(col().grow(1.0).child(p.field("field-smtp-host", "Server", &f.smtp_host, |s| &mut s.form.smtp_host)))
+            .child(col().w(80.0).child(p.field("field-smtp-port", "Port", &f.smtp_port, |s| &mut s.form.smtp_port))))
+            .child(security_picker(p, "field-smtp-security", f.smtp_security, |s, sec| s.set_form_security(sec)));
     }
     let folder = f.folder.as_ref().map_or("Choose download folder…".into(), |p| p.display().to_string());
     panel = panel
@@ -591,6 +620,7 @@ fn prefs_dialog(s: &State, p: &Pal) -> El {
     }
     let page = match s.section {
         Section::Storage => storage_page(s, p),
+        Section::Accounts => accounts_page(s, p),
     };
     col().key("settings-dialog").role("dialog").label("Settings").w_full().max_w(760.0).h(500.0).radius(12.0).fill(p.side).border(1.0, p.line)
         .modal(true, close)
@@ -600,6 +630,87 @@ fn prefs_dialog(s: &State, p: &Pal) -> El {
             .child(nav)
             .child(el().w(1.0).h_full().fill(p.line))
             .child(col().grow(1.0).min_w(0.0).h_full().scroll(ScrollSpec { stick_bottom: false }).child(page)))
+}
+
+/// SSL/TLS or STARTTLS, as a two-way radio group keyed `<key>-tls` and `<key>-starttls`.
+fn security_picker(p: &Pal, key: &str, on: Security, pick: impl Fn(&mut State, Security) + Copy + 'static) -> El {
+    let mut group = row().key(key).role("radiogroup").label("Security").w_full().padding(2.0).radius(8.0).fill(p.bg).border(1.0, p.line);
+    for sec in [Security::Tls, Security::StartTls] {
+        let label = format!("{} ({})", sec.label(), sec.default_port());
+        let sel = on == sec;
+        group = group.child(el().key(format!("{key}-{}", sec.as_str())).role("radio").label(label.clone()).checked(sel).grow(1.0).h(30.0).center().radius(6.0)
+            .fill(if sel { p.sel } else { p.bg }).hover(p.hover)
+            .on_press(move |s: &mut State| pick(s, sec))
+            .child(text(label).font(SMALL).color(if sel { p.text } else { p.muted })));
+    }
+    group
+}
+
+/// Settings › Accounts: each account's outgoing server, editable.
+fn accounts_page(s: &State, p: &Pal) -> El {
+    let mut page = col().key("settings-accounts").w_full().padding(20.0).gap(14.0).child(p.t("Accounts", HEAD))
+        .child(p.m("Outgoing mail signs in with the same username and password as incoming mail.", SMALL).wrap());
+    if s.smtp_edits.is_empty() {
+        return page.child(p.m("No accounts yet.", BODY).key("accounts-empty"));
+    }
+    for (i, e) in s.smtp_edits.iter().enumerate() {
+        let Some(a) = s.accounts.iter().find(|a| a.cfg.id == e.id) else { continue };
+        let id = e.id;
+        let input = |key: String, label: &str, edit: &TextEdit, pick: fn(&mut SmtpEdit) -> &mut TextEdit| {
+            col().w_full().gap(3.0).child(p.m(label, SMALL)).child(
+                text_input(edit, BODY).key(key).label(label.to_string()).placeholder(label, p.muted).color(p.text)
+                    .w_full().h(32.0).px(8.0).radius(6.0).fill(p.bg).border(1.0, p.line)
+                    .on_edit(rune::edit_access(move |s: &mut State| pick(&mut s.smtp_edits[i]))),
+            )
+        };
+        let mut card = col().key(format!("account-{id}")).role("group").label(format!("{} outgoing server", a.cfg.email)).w_full().padding(14.0).gap(8.0).radius(10.0)
+            .fill(p.bg).border(1.0, p.line)
+            .child(row().w_full().gap(10.0)
+                .child(avatar(&a.cfg.name, 28.0, p.on_accent, p.accent))
+                .child(col().grow(1.0).min_w(0.0).child(p.t(&a.cfg.name, STRONG).truncate()).child(p.m(format!("{} · {}", a.cfg.email, a.cfg.protocol.name()), SMALL).truncate())))
+            .child(p.m("OUTGOING MAIL (SMTP)", SECTION))
+            .child(row().w_full().gap(6.0)
+                .child(col().grow(1.0).child(input(format!("smtp-host-{id}"), "Server", &e.host, |e| &mut e.host)))
+                .child(col().w(80.0).child(input(format!("smtp-port-{id}"), "Port", &e.port, |e| &mut e.port))))
+            .child(security_picker(p, &format!("smtp-security-{id}"), e.security, move |s, sec| s.set_smtp_security(i, sec)));
+        let mut actions = row().w_full().gap(8.0);
+        match &e.msg {
+            Some(Ok(m)) => actions = actions.child(p.m(m.clone(), SMALL).key(format!("smtp-msg-{id}")).grow(1.0).wrap()),
+            Some(Err(m)) => actions = actions.child(text(m.clone()).key(format!("smtp-msg-{id}")).font(SMALL).color(p.error).grow(1.0).wrap()),
+            None => actions = actions.child(el().grow(1.0)),
+        }
+        card = card.child(actions.child(p.button(&format!("btn-smtp-save-{id}"), "Save", true).on_press(move |s: &mut State| s.save_smtp(i))));
+        page = page.child(card);
+    }
+    page
+}
+
+/// The compose modal: To, Cc, Subject and a plain-text body.
+fn compose_dialog(s: &State, p: &Pal) -> El {
+    let c = &s.compose;
+    let from = s.account().map_or(String::new(), |a| format!("{} <{}>", a.cfg.name, a.cfg.email));
+    let mut panel = col().key("compose-dialog").role("dialog").label("New message").w(600.0).padding(20.0).gap(10.0).radius(12.0)
+        .fill(p.side).border(1.0, p.line)
+        // Escape closes it (not while sending); a click outside does not, so a draft is not lost.
+        .modal(false, |s: &mut State| s.close_compose())
+        .child(row().w_full().gap(8.0).child(p.t("New message", HEAD).grow(1.0)).child(close_button(p, "btn-compose-close", |s| s.close_compose())))
+        .child(p.stat("compose-from", "From", from, None))
+        .child(p.field("compose-to", "To (separate addresses with commas)", &c.to, |s| &mut s.compose.to))
+        .child(p.field("compose-cc", "Cc (optional)", &c.cc, |s| &mut s.compose.cc))
+        .child(p.field("compose-subject", "Subject", &c.subject, |s| &mut s.compose.subject))
+        .child(col().w_full().gap(3.0).child(p.m("Message", SMALL))
+            .child(text_input(&c.body, BODY).key("compose-body").label("Message").placeholder("Write your message…", p.muted).color(p.text)
+                .w_full().h(240.0).px(8.0).py(6.0).radius(6.0).fill(p.bg).border(1.0, p.line)
+                // Return starts a new line here instead of sending.
+                .on_submit(|s: &mut State, _| s.compose.body.insert("\n"))
+                .on_edit(|s: &mut State| &mut s.compose.body)));
+    if let Some(e) = &c.error {
+        panel = panel.child(text(e.clone()).key("compose-error").role("alert").font(BODY).color(p.error).wrap());
+    }
+    let mut bottom = row().w_full().gap(8.0);
+    bottom = if c.sending { bottom.child(p.m("Sending…", BODY).key("compose-status").role("status").grow(1.0)) } else { bottom.child(el().grow(1.0)) };
+    let send = p.button("compose-send", "Send", !c.sending).px(18.0);
+    panel.child(bottom.child(if c.sending { send.disabled(true) } else { send.on_press(|s: &mut State| s.send_compose()) }))
 }
 
 /// A share bar: `part` of `whole`, in the accent over the line colour.
@@ -693,7 +804,9 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .on_press(|s: &mut State| s.drawer = false))
             .child(row().absolute(0.0, 0.0).h_full().child(sidebar(s, &p).on_escape(|s: &mut State, _| s.drawer = false)));
     }
-    let overlay = if s.form.open {
+    let overlay = if s.compose.open {
+        Some(compose_dialog(s, &p))
+    } else if s.form.open {
         Some(add_dialog(s, &p))
     } else if s.prefs_open {
         Some(prefs_dialog(s, &p))
