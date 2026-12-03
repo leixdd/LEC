@@ -139,7 +139,11 @@ impl Prefs {
     pub fn load(conn: &Connection) -> db::Result<Prefs> {
         let mut p = Prefs::default();
         let get = |k: &str| db::get_setting(conn, k);
-        let flag = |v: Option<String>, d: bool| v.map_or(d, |v| v == "1");
+        let flag = |v: Option<String>, d: bool| match v.as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => d,
+        };
         if let Some(v) = get("view")?.and_then(|v| from_id(&VIEWS, &v)) {
             p.view = v;
         }
@@ -240,6 +244,16 @@ pub fn fmt_clock(ts: i64, offset: i64) -> String {
     format!("{:02}:{:02}", d.hour, d.minute)
 }
 
+/// The local day number of `ts` (days since 1970-01-01 in local time).
+pub fn local_day(ts: i64, offset: i64) -> i64 {
+    (ts + offset).div_euclid(86_400)
+}
+
+/// Seconds from `ts` to the next local midnight (1..=86400).
+pub fn secs_to_midnight(ts: i64, offset: i64) -> i64 {
+    86_400 - (ts + offset).rem_euclid(86_400)
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
@@ -284,6 +298,8 @@ pub struct State {
     show_settings: bool,
     /// The narrow layout's sidebar drawer is open.
     drawer: bool,
+    /// The local day the list's row times were drawn on; a new day bumps `version`.
+    day: i64,
     /// Seconds to add to a UTC time for local time.
     utc_offset: i64,
     /// Debounce counters for the stats job, per account.
@@ -336,6 +352,7 @@ impl State {
             show_source: false,
             show_settings: false,
             drawer: false,
+            day: 0,
             utc_offset: 0,
             stats_gen: HashMap::new(),
             scene: false,
@@ -889,9 +906,18 @@ impl State {
 
 // ---------- Frame hooks ----------
 
-/// Debounces the search (150 ms) and times out the Undo bar (5 s) and "Copied ✓" (2 s).
+/// Debounces the search (150 ms), times out the Undo bar (5 s) and "Copied ✓" (2 s), and
+/// redraws the rows at local midnight so "HH:mm today" times don't go stale.
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    let wall = unix_now();
+    let today = local_day(wall, s.utc_offset);
+    if today != s.day {
+        s.day = today;
+        s.version += 1;
+        changed = true;
+    }
+    tx.wake_after(Duration::from_secs(secs_to_midnight(wall, s.utc_offset) as u64));
     if *s.search.text != *s.search_seen {
         s.search_seen = s.search.text.to_string();
         s.search_due = Some(now + 0.15);
@@ -934,7 +960,7 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus("search", true);
         return true;
     }
-    if tx.text_focused() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || s.form.open || s.show_source || s.show_settings {
+    if tx.text_focused() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || s.form.open || s.show_source || s.show_settings || s.drawer {
         return false;
     }
     match &ev.key {
@@ -1216,6 +1242,17 @@ mod tests {
     }
 
     #[test]
+    fn local_day_changes_at_local_midnight() {
+        let now = 1_796_292_000; // 2026-12-03 10:00 UTC
+        let jst = 9 * 3600; // 19:00 local
+        assert_eq!(secs_to_midnight(now, jst), 5 * 3600);
+        assert_eq!(local_day(now + 5 * 3600 - 1, jst), local_day(now, jst));
+        assert_eq!(local_day(now + 5 * 3600, jst), local_day(now, jst) + 1);
+        assert_eq!(secs_to_midnight(now + 5 * 3600, jst), 86_400);
+        assert_eq!(local_day(now, 0), local_day(now, jst));
+    }
+
+    #[test]
     fn prefs_round_trip_through_settings() {
         let conn = db::open(&db::memory_location()).unwrap();
         assert_eq!(Prefs::load(&conn).unwrap(), Prefs::default());
@@ -1237,6 +1274,12 @@ mod tests {
         db::set_setting(&conn, "accent", "blue").unwrap();
         let back = Prefs::load(&conn).unwrap();
         assert_eq!((back.view, back.accent.as_str()), (View::All, DEFAULT_ACCENT));
+        // A corrupt grouping value keeps the default (on), not off.
+        db::set_setting(&conn, "group_bounces", "yes").unwrap();
+        db::set_setting(&conn, "filter_unread", "").unwrap();
+        let back = Prefs::load(&conn).unwrap();
+        assert!(back.group_bounces);
+        assert!(!back.unread);
     }
 
     #[test]
