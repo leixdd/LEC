@@ -232,6 +232,17 @@ pub fn insert_account(conn: &Connection, a: &Account) -> Result<i64> {
     Ok(id)
 }
 
+/// Saves an edited account: everything but its protocol and Keychain service, which stay as
+/// they were (the service names where the password is, whatever the host or username now).
+pub fn update_account(conn: &Connection, a: &Account) -> Result<()> {
+    conn.execute(
+        "UPDATE accounts SET name = ?2, email = ?3, host = ?4, port = ?5, username = ?6, folder = ?7, smtp_host = ?8, smtp_port = ?9, smtp_security = ?10
+         WHERE id = ?1",
+        params![a.id, a.name, a.email, a.host, a.port, a.username, a.folder.to_string_lossy(), a.smtp_host, a.smtp_port, a.smtp_security.as_str()],
+    )?;
+    Ok(())
+}
+
 /// Changes an account's outgoing server. The password stays where it is.
 pub fn update_smtp(conn: &Connection, account: i64, host: &str, port: u16, security: Security) -> Result<()> {
     conn.execute(
@@ -372,18 +383,24 @@ const RECONCILE_BATCH: usize = 200;
 /// Imports every `.eml` in the account's folder that has no row yet (first migration, or a
 /// crash between saving a file and inserting it). Files are only read. Returns how many
 /// files were parsed; each gets a row (hidden when it duplicates another message), so a
-/// later run parses none of them again.
+/// later run parses none of them again. A file whose id already has a row (a copy in a
+/// folder the account moved to) is skipped: the row keeps pointing at the original file.
 pub fn reconcile(conn: &Connection, a: &Account) -> Result<usize> {
     let Ok(dir) = std::fs::read_dir(&a.folder) else { return Ok(0) };
     let known: HashSet<String> = {
         let mut st = conn.prepare("SELECT path FROM messages")?;
         st.query_map([], |r| r.get(0))?.collect::<Result<_>>()?
     };
+    let known_uids: HashSet<String> = {
+        let mut st = conn.prepare("SELECT uid FROM messages WHERE account_id = ?1")?;
+        st.query_map([a.id], |r| r.get(0))?.collect::<Result<_>>()?
+    };
     let new: Vec<(PathBuf, String)> = dir
         .flatten()
         .map(|e| e.path())
         .filter(|p| !known.contains(p.to_string_lossy().as_ref()))
         .filter_map(|p| p.file_name().and_then(|n| n.to_str()).and_then(crate::uid_from_file_name).map(|uid| (p, uid)))
+        .filter(|(_, uid)| !known_uids.contains(uid))
         .collect();
     // One transaction per batch: fast for thousands of files, without holding the write lock
     // (and blocking the UI's read/star writes) for the whole import.
