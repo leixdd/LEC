@@ -1,4 +1,4 @@
-//! Renders the Account settings scenes headless with the real binary and checks the layout:
+//! Renders the Account and Settings scenes headless with the real binary and checks the layout:
 //! no scroll viewport collapses to 0 pt, and the dialog's controls are drawn inside it, inside
 //! the window, and can be pressed. Scenes use an in-memory database and a temp HOME.
 
@@ -83,4 +83,24 @@ fn account_settings_dialog_fits_its_content_and_the_window() {
         check("account-settings", w, h, &["btn-settings-close"]);
         check("account-edit", w, h, &["acct-name", "btn-account-save", "btn-account-cancel", "btn-settings-close"]);
     }
+}
+
+#[test]
+fn settings_mcp_section_is_inside_the_window() {
+    // The app Settings modal on the MCP section (MCP on, account 1 ticked): the section tabs, the
+    // switch, the account tick and the copy button are drawn inside the dialog and can be pressed.
+    check_in(
+        "settings-mcp",
+        "settings-dialog",
+        1280,
+        800,
+        &["settings-nav-storage", "settings-nav-accounts", "settings-nav-mcp", "mcp-enabled", "mcp-account-1", "btn-mcp-copy"],
+    );
+    // The config block scrolls, so only its top edge must be in the dialog.
+    let (tree, stderr) = render("settings-mcp", 1280, 800);
+    assert!(!stderr.contains("0 pt tall"), "a scroll viewport collapsed:\n{stderr}");
+    let d = rect(find(&tree, "settings-dialog").expect("no settings-dialog"));
+    let config = rect(find(&tree, "mcp-config").expect("no mcp-config"));
+    assert!(config[2] > 0.0 && config[3] > 0.0, "mcp-config has no size: {config:?}");
+    assert!(config[1] >= d[1] && config[1] < d[1] + d[3], "mcp-config starts outside the dialog {d:?}: {config:?}");
 }
