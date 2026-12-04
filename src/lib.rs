@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod db;
 mod derive;
+pub mod mcp;
 mod ui;
 pub use derive::{Bounce, Derived, derive, detect_bounce, detect_code};
 pub use ui::{State, app};
