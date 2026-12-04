@@ -15,6 +15,9 @@ fn render(scene: &str, w: u32, h: u32) -> (Value, String) {
         .args(["--scene", scene, "--size", &format!("{w}x{h}"), "--settle", "--tree"])
         .arg(&tree)
         .env("HOME", &dir)
+        // The redesign scene refills a fixed temp folder: each render gets its own, so renders
+        // running in parallel never delete each other's demo files.
+        .env("TMPDIR", &dir)
         .env_remove("LOCAL_EMAIL_CLIENT_DB")
         .env_remove("LOCAL_EMAIL_CLIENT_CONFIG")
         .output()
@@ -111,4 +114,73 @@ fn settings_mcp_section_is_inside_the_window() {
     assert!(btn[2] > 0.0 && btn[3] > 0.0 && btn[0] >= d[0] && btn[0] + btn[2] <= d[0] + d[2], "btn-mcp-copy-prompt {btn:?} is not inside the dialog {d:?}");
     let prompt = rect(find(&tree, "mcp-prompt").expect("no mcp-prompt"));
     assert!(prompt[2] > 0.0 && prompt[3] > 0.0 && prompt[1] > config[1], "mcp-prompt {prompt:?} is not drawn below mcp-config {config:?}");
+}
+
+/// The accessible name and states of the node keyed `key`.
+fn name_states(tree: &Value, key: &str) -> (String, Vec<String>) {
+    let n = find(tree, key).unwrap_or_else(|| panic!("no {key}"));
+    let name = n["name"].as_str().unwrap_or_default().to_string();
+    let states = n["states"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
+    (name, states)
+}
+
+#[test]
+fn settings_language_section_fits_and_headless_system_is_english() {
+    let keys = ["settings-nav-storage", "settings-nav-accounts", "settings-nav-language", "settings-nav-mcp", "language-system", "language-en", "language-ja"];
+    check_in("settings-language", "settings-dialog", 1280, 800, &keys);
+    check_in("ja-settings-language", "settings-dialog", 1280, 800, &keys);
+    // Headless, System never follows the machine's language: it reads English.
+    let (tree, _) = render("settings-language", 1280, 800);
+    let (name, states) = name_states(&tree, "language-system");
+    assert_eq!(name, "System (English)");
+    assert!(states.iter().any(|s| s == "checked"), "System is the default: {states:?}");
+    assert_eq!(name_states(&tree, "settings-nav-language").0, "Language");
+    // Japanese chosen: the whole dialog is Japanese, and 日本語 is checked.
+    let (tree, _) = render("ja-settings-language", 1280, 800);
+    assert_eq!(name_states(&tree, "settings-nav-language").0, "言語");
+    assert_eq!(name_states(&tree, "settings-dialog").0, "設定");
+    assert_eq!(name_states(&tree, "language-system").0, "システム（English）");
+    assert!(name_states(&tree, "language-ja").1.iter().any(|s| s == "checked"));
+}
+
+#[test]
+fn japanese_dialogs_fit_like_the_english_ones() {
+    check("ja-account-settings", 1280, 800, &["btn-account-edit", "btn-settings-close", "btn-account-remove"]);
+    check_in("ja-remove-account", "remove-dialog", 1280, 800, &["remove-delete-files", "btn-remove-cancel", "btn-remove-confirm"]);
+    check("ja-account-edit", 1280, 800, &["acct-name", "acct-port", "acct-smtp-port", "btn-account-save", "btn-account-cancel", "btn-settings-close"]);
+    for (w, h) in [(1280, 600), (900, 480)] {
+        check("ja-account-settings", w, h, &["btn-settings-close"]);
+        check("ja-account-edit", w, h, &["acct-name", "btn-account-save", "btn-account-cancel", "btn-settings-close"]);
+    }
+    for scene in ["add-dialog-tiles", "ja-add-dialog-tiles"] {
+        check_in(scene, "add-dialog", 1280, 800, &["tile-google", "tile-pop", "tile-imap", "btn-dialog-close"]);
+    }
+    for scene in ["add-dialog-pop", "ja-add-dialog-pop"] {
+        check_in(scene, "add-dialog", 1280, 800, &["btn-back", "field-display-name", "field-email", "field-port", "field-smtp-port", "field-folder", "btn-add-account"]);
+    }
+    check_in("ja-settings-mcp", "settings-dialog", 1280, 800, &["settings-nav-mcp", "mcp-enabled", "mcp-account-1", "btn-mcp-copy"]);
+    check_in("ja-compose", "compose-dialog", 1280, 800, &["compose-to", "compose-subject", "compose-body", "compose-send"]);
+    let (tree, _) = render("ja-remove-account", 1280, 800);
+    assert_eq!(name_states(&tree, "btn-remove-cancel").0, "キャンセル");
+    assert_eq!(name_states(&tree, "btn-remove-confirm").0, "アカウントを削除");
+}
+
+#[test]
+fn japanese_main_window_controls_are_in_view() {
+    for scene in ["redesign", "ja-redesign"] {
+        let (tree, stderr) = render(scene, 1280, 800);
+        assert!(!stderr.contains("0 pt tall"), "{scene}: a scroll viewport collapsed:\n{stderr}");
+        let win = [0.0, 0.0, 1280.0, 800.0];
+        for key in ["btn-compose", "btn-fetch", "btn-settings", "search", "btn-sort", "chip-hide-bounces", "date-any", "date-last7", "btn-star", "btn-delete", "btn-next", "btn-copy-code"] {
+            let n = find(&tree, key).unwrap_or_else(|| panic!("{scene}: no {key}"));
+            let r = rect(n);
+            assert!(r[2] > 0.0 && r[3] > 0.0 && inside(r, win), "{scene}: {key} {r:?} is not in the window");
+        }
+        // The date choices keep one row, as in English.
+        let dates = rect(find(&tree, "date-range").unwrap());
+        assert!(dates[3] <= 40.0, "{scene}: the date row wrapped: {dates:?}");
+    }
+    let (tree, _) = render("ja-redesign", 1280, 800);
+    assert_eq!(name_states(&tree, "mailbox-all").0, "受信トレイ");
+    assert_eq!(name_states(&tree, "btn-settings").0, "設定");
 }
