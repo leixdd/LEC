@@ -2070,6 +2070,23 @@ mod tests {
     }
 
     #[test]
+    fn copied_label_belongs_only_to_the_button_pressed() {
+        // The copy callback sets `copied` and `copied_key` together; mirror that for each button.
+        let keys = ["btn-copy-code", "btn-mcp-copy", "btn-mcp-copy-prompt"];
+        let mut s = State::new(db::memory_location(), None);
+        assert!(keys.iter().all(|k| !s.copied(k)), "no label before any copy");
+        for pressed in keys {
+            s.copied = Some(None);
+            s.copied_key = pressed;
+            for key in keys {
+                assert_eq!(s.copied(key), key == pressed, "after pressing {pressed}, {key} shows Copied");
+            }
+        }
+        s.copied = None;
+        assert!(keys.iter().all(|k| !s.copied(k)), "the label clears with the timer");
+    }
+
+    #[test]
     fn local_day_changes_at_local_midnight() {
         let now = 1_796_292_000; // 2026-12-03 10:00 UTC
         let jst = 9 * 3600; // 19:00 local
