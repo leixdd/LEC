@@ -614,6 +614,11 @@ fn tool_errors_follow_the_app_language() {
     assert_eq!(ask(&fx).0, "ID 999999 のメッセージはありません。");
     db::set_setting(&conn, "language_resolved", "en").unwrap();
     assert_eq!(ask(&fx).0, "No message with id 999999.");
+    // English chosen explicitly in Settings › Language.
+    db::set_setting(&conn, "language", "en").unwrap();
+    let (unknown, not_enabled) = ask(&fx);
+    assert_eq!(unknown, "No message with id 999999.");
+    assert!(not_enabled.contains("is not enabled for MCP"), "{not_enabled}");
     // Tool names stay English whatever the language.
     db::set_setting(&conn, "language", "ja").unwrap();
     let resps = exchange(&fx, vec![json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})]);
