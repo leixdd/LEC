@@ -1160,10 +1160,19 @@ impl State {
         self.save_mcp();
     }
 
-    /// The client config for Settings › MCP: this binary's absolute path and `--mcp`.
+    /// This binary's absolute path, which MCP clients start with `--mcp`.
+    fn mcp_exe() -> String {
+        std::env::current_exe().map_or_else(|_| "local-email-client".into(), |p| p.display().to_string())
+    }
+
+    /// The client config for Settings › MCP.
     fn mcp_config(&self) -> String {
-        let exe = std::env::current_exe().map_or_else(|_| "local-email-client".into(), |p| p.display().to_string());
-        crate::mcp::client_config(&exe)
+        crate::mcp::client_config(&Self::mcp_exe())
+    }
+
+    /// The agent prompt for Settings › MCP, with this binary's path in its connect steps.
+    fn mcp_prompt(&self) -> String {
+        crate::mcp::agent_prompt(&Self::mcp_exe())
     }
 
     fn copy_mcp_config(&mut self, tx: &mut Tx) {
