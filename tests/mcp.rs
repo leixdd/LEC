@@ -593,6 +593,40 @@ fn read_message_of_an_unknown_id_is_an_error() {
 }
 
 #[test]
+fn tool_errors_follow_the_app_language() {
+    let fx = Fixture::new("lang");
+    let conn = fx.conn();
+    let s = seed(&fx, &conn);
+    enable(&conn, &s);
+    let ask = |fx: &Fixture| {
+        let resps = exchange(fx, vec![call(2, "read_message", json!({"id": 999_999})), call(3, "list_messages", json!({"account": s.bob}))]);
+        (tool_error(reply(&resps, 2)), tool_error(reply(&resps, 3)))
+    };
+    assert_eq!(ask(&fx).0, "No message with id 999999.", "English without a language setting");
+    // Japanese chosen in Settings › Language.
+    db::set_setting(&conn, "language", "ja").unwrap();
+    let (unknown, not_enabled) = ask(&fx);
+    assert_eq!(unknown, "ID 999999 のメッセージはありません。");
+    assert!(not_enabled.contains("MCP で有効になっていません"), "{not_enabled}");
+    // System: the language the app last resolved it to.
+    db::set_setting(&conn, "language", "system").unwrap();
+    db::set_setting(&conn, "language_resolved", "ja").unwrap();
+    assert_eq!(ask(&fx).0, "ID 999999 のメッセージはありません。");
+    db::set_setting(&conn, "language_resolved", "en").unwrap();
+    assert_eq!(ask(&fx).0, "No message with id 999999.");
+    // English chosen explicitly in Settings › Language.
+    db::set_setting(&conn, "language", "en").unwrap();
+    let (unknown, not_enabled) = ask(&fx);
+    assert_eq!(unknown, "No message with id 999999.");
+    assert!(not_enabled.contains("is not enabled for MCP"), "{not_enabled}");
+    // Tool names stay English whatever the language.
+    db::set_setting(&conn, "language", "ja").unwrap();
+    let resps = exchange(&fx, vec![json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})]);
+    let names: Vec<_> = reply(&resps, 2)["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names, ["list_accounts", "list_messages", "read_message"]);
+}
+
+#[test]
 fn calls_without_their_required_arguments_are_refused() {
     let fx = Fixture::new("missing-args");
     let conn = fx.conn();
