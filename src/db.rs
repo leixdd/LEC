@@ -306,8 +306,8 @@ pub fn import_accounts_json(conn: &Connection, json: &Path) -> std::result::Resu
     if get_setting(conn, DONE).map_err(|e| e.to_string())?.is_some() || !json.is_file() {
         return Ok(0);
     }
-    let bytes = std::fs::read(json).map_err(|e| format!("Could not read {}: {e}", json.display()))?;
-    let list: Vec<JsonAccount> = serde_json::from_slice(&bytes).map_err(|e| format!("Could not parse {}: {e}", json.display()))?;
+    let bytes = std::fs::read(json).map_err(|e| trf!("Could not read {path}: {error}", path = json.display(), error = e))?;
+    let list: Vec<JsonAccount> = serde_json::from_slice(&bytes).map_err(|e| trf!("Could not parse {path}: {error}", path = json.display(), error = e))?;
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let mut n = 0;
     for j in list {

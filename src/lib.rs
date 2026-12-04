@@ -10,6 +10,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+// First, so its `trf!` macro is in scope in the modules below.
+#[macro_use]
+pub mod i18n;
 pub mod db;
 mod derive;
 pub mod mcp;
@@ -290,20 +293,20 @@ pub fn config_path() -> PathBuf {
 pub fn save_password(acct: &Account, password: &str) -> Result<(), String> {
     rune::credentials::Credentials::system()
         .write(&acct.service, &acct.username, password.as_bytes())
-        .map_err(|e| format!("Could not save password: {e}"))
+        .map_err(|e| trf!("Could not save password: {error}", error = e))
 }
 
 pub fn load_password(acct: &Account) -> Result<String, String> {
     match rune::credentials::Credentials::system().read(&acct.service) {
         Ok(Some(c)) => Ok(String::from_utf8_lossy(c.secret()).into_owned()),
-        Ok(None) => Err("No saved password for this account".into()),
-        Err(e) => Err(format!("Could not read password: {e}")),
+        Ok(None) => Err(i18n::tr("No saved password for this account").into()),
+        Err(e) => Err(trf!("Could not read password: {error}", error = e)),
     }
 }
 
 /// Removes the account's password from the Keychain (nothing stored is not an error). Blocks.
 pub fn delete_password(acct: &Account) -> Result<(), String> {
-    rune::credentials::Credentials::system().delete(&acct.service).map_err(|e| format!("Could not remove the saved password: {e}"))
+    rune::credentials::Credentials::system().delete(&acct.service).map_err(|e| trf!("Could not remove the saved password: {error}", error = e))
 }
 
 /// Deletes the message files `paths` (as the account's rows list them) and any `.part`
@@ -324,17 +327,17 @@ pub fn delete_message_files(folder: &Path, paths: &[PathBuf]) -> (usize, Vec<Str
             let inside = p.canonicalize().is_ok_and(|c| c.starts_with(&root) && c != root);
             if !inside {
                 if listed {
-                    problems.push(format!("Kept (outside {}): {}", folder.display(), p.display()));
+                    problems.push(trf!("Kept (outside {folder}): {path}", folder = folder.display(), path = p.display()));
                 }
                 continue;
             }
             if !meta.is_file() {
-                problems.push(format!("Kept (not a regular file): {}", p.display()));
+                problems.push(trf!("Kept (not a regular file): {path}", path = p.display()));
                 continue;
             }
             match std::fs::remove_file(p) {
                 Ok(()) => deleted += 1,
-                Err(e) => problems.push(format!("Could not delete {}: {e}", p.display())),
+                Err(e) => problems.push(trf!("Could not delete {path}: {error}", path = p.display(), error = e)),
             }
         }
     }
@@ -356,10 +359,10 @@ type Tls = BufReader<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>;
 fn tcp_connect(host: &str, port: u16) -> Result<TcpStream, String> {
     let addr = (host, port)
         .to_socket_addrs()
-        .map_err(|e| format!("Cannot resolve {host}: {e}"))?
+        .map_err(|e| trf!("Cannot resolve {host}: {error}", host = host, error = e))?
         .next()
-        .ok_or_else(|| format!("Cannot resolve {host}"))?;
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| format!("Cannot connect to {host}:{port}: {e}"))?;
+        .ok_or_else(|| trf!("Cannot resolve {host}", host = host))?;
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| trf!("Cannot connect to {host}:{port}: {error}", host = host, port = port, error = e))?;
     tcp.set_read_timeout(Some(Duration::from_secs(60))).ok();
     tcp.set_write_timeout(Some(Duration::from_secs(60))).ok();
     Ok(tcp)
@@ -374,7 +377,7 @@ fn tls_wrap<S: Read + Write>(host: &str, sock: S) -> Result<rustls::StreamOwned<
         .map_err(|e| e.to_string())?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| format!("Invalid host: {host}"))?;
+    let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| trf!("Invalid host: {host}", host = host))?;
     let conn = rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
     Ok(rustls::StreamOwned::new(conn, sock))
 }
@@ -399,24 +402,27 @@ fn read_line(s: &mut impl BufRead) -> Result<Vec<u8>, String> {
 pub fn read_line_max<R: BufRead + ?Sized>(s: &mut R, max: usize) -> Result<Vec<u8>, String> {
     let mut line = Vec::new();
     match s.take(max as u64 + 1).read_until(b'\n', &mut line) {
-        Ok(0) => Err("Connection closed by server".into()),
-        Ok(_) if line.len() > max => Err(format!("{OVERSIZED} (a line over {max} bytes)")),
+        Ok(0) => Err(i18n::tr("Connection closed by server").into()),
+        Ok(_) if line.len() > max => Err(trf!("Server sent an oversized response (a line over {max} bytes)", max = max)),
         Ok(_) => Ok(line),
-        Err(e) => Err(format!("Read failed: {e}")),
+        Err(e) => Err(trf!("Read failed: {error}", error = e)),
     }
 }
 
 fn send<S: Write>(s: &mut BufReader<S>, cmd: &str) -> Result<(), String> {
     let w = s.get_mut();
-    w.write_all(cmd.as_bytes()).and_then(|_| w.write_all(b"\r\n")).and_then(|_| w.flush()).map_err(|e| format!("Write failed: {e}"))
+    w.write_all(cmd.as_bytes()).and_then(|_| w.write_all(b"\r\n")).and_then(|_| w.flush()).map_err(|e| trf!("Write failed: {error}", error = e))
 }
 
 /// Rejects a username or password containing CR, LF or NUL, which would let it inject
 /// extra POP3 or IMAP commands.
 pub fn check_credentials(username: &str, password: &str) -> Result<(), String> {
-    for (what, v) in [("Username", username), ("Password", password)] {
+    for (what, v) in [
+        (i18n::tr("Username must not contain line breaks or NUL characters."), username),
+        (i18n::tr("Password must not contain line breaks or NUL characters."), password),
+    ] {
         if v.contains(['\r', '\n', '\0']) {
-            return Err(format!("{what} must not contain line breaks or NUL characters."));
+            return Err(what.into());
         }
     }
     Ok(())
@@ -435,7 +441,7 @@ pub fn fetch(acct: &Account, password: &str, skip: &dyn Fn(&str) -> bool, on: &m
 
 fn pop3_ok(s: &mut Tls, what: &str) -> Result<String, String> {
     let line = String::from_utf8_lossy(&read_line(s)?).trim_end().to_string();
-    if line.starts_with("+OK") { Ok(line) } else { Err(format!("{what}: {line}")) }
+    if line.starts_with("+OK") { Ok(line) } else { Err(format!("{}: {line}", i18n::tr(what))) }
 }
 
 fn pop3_multi(s: &mut impl BufRead) -> Result<Vec<u8>, String> {
@@ -448,7 +454,7 @@ pub fn pop3_multi_max(s: &mut impl BufRead, max_line: usize, max: usize) -> Resu
     loop {
         let line = read_line_max(s, max_line)?;
         if body.len() + line.len() > max {
-            return Err(format!("{OVERSIZED} (a message over {max} bytes)"));
+            return Err(trf!("Server sent an oversized response (a message over {max} bytes)", max = max));
         }
         let end = line == b".\r\n" || line == b".\n";
         body.extend_from_slice(&line);
@@ -459,6 +465,7 @@ pub fn pop3_multi_max(s: &mut impl BufRead, max_line: usize, max: usize) -> Resu
 }
 
 fn pop3(s: &mut Tls, acct: &Account, password: &str, skip: &dyn Fn(&str) -> bool, on: &mut dyn FnMut(Event)) -> Result<(), String> {
+    // `pop3_ok` translates these.
     pop3_ok(s, "Server greeting")?;
     send(s, &format!("USER {}", acct.username))?;
     pop3_ok(s, "Login failed")?;
@@ -475,7 +482,7 @@ fn pop3(s: &mut Tls, acct: &Account, password: &str, skip: &dyn Fn(&str) -> bool
         send(s, &format!("RETR {n}"))?;
         pop3_ok(s, "RETR failed")?;
         let raw = dot_unstuff(&pop3_multi(s)?);
-        let path = save_eml(&acct.folder, &uid, &raw).map_err(|e| format!("Save failed: {e}"))?;
+        let path = save_eml(&acct.folder, &uid, &raw).map_err(|e| trf!("Save failed: {error}", error = e))?;
         on(Event::Saved { uid, path, raw });
     }
     send(s, "QUIT").ok();
@@ -500,7 +507,7 @@ pub fn literal_len(line: &str) -> Result<Option<usize>, String> {
     }
     match n.parse::<usize>() {
         Ok(n) if n <= MAX_LITERAL => Ok(Some(n)),
-        _ => Err(format!("{OVERSIZED} (a literal of {n} bytes, limit {MAX_LITERAL})")),
+        _ => Err(trf!("Server sent an oversized response (a literal of {n} bytes, limit {max})", n = n, max = MAX_LITERAL)),
     }
 }
 
@@ -529,7 +536,7 @@ fn imap_read(s: &mut impl BufRead, t: &str, cmd: &str, max_line: usize, max: usi
         let line = read_line_max(&mut *s, max_line)?;
         *total += line.len();
         if *total > max {
-            return Err(format!("{OVERSIZED} (a response over {max} bytes)"));
+            return Err(trf!("Server sent an oversized response (a response over {max} bytes)", max = max));
         }
         Ok(String::from_utf8_lossy(&line).into_owned())
     };
@@ -539,13 +546,13 @@ fn imap_read(s: &mut impl BufRead, t: &str, cmd: &str, max_line: usize, max: usi
         while let Some(n) = literal_len(&line)? {
             total += n;
             if total > max {
-                return Err(format!("{OVERSIZED} (a response over {max} bytes)"));
+                return Err(trf!("Server sent an oversized response (a response over {max} bytes)", max = max));
             }
             let mut lit = Vec::with_capacity(n.min(MAX_LINE));
             match s.take(n as u64).read_to_end(&mut lit) {
                 Ok(got) if got == n => {}
-                Ok(_) => return Err("Connection closed by server".into()),
-                Err(e) => return Err(format!("Read failed: {e}")),
+                Ok(_) => return Err(i18n::tr("Connection closed by server").into()),
+                Err(e) => return Err(trf!("Read failed: {error}", error = e)),
             }
             resp.literals.push(lit);
             line = format!("{} {}", line.trim_end(), next_line(s, &mut total)?);
@@ -566,10 +573,10 @@ pub fn imap_quote(s: &str) -> String {
 fn imap(s: &mut Tls, acct: &Account, password: &str, skip: &dyn Fn(&str) -> bool, on: &mut dyn FnMut(Event)) -> Result<(), String> {
     let greeting = String::from_utf8_lossy(&read_line(s)?).into_owned();
     if !greeting.starts_with("* OK") {
-        return Err(format!("Server greeting: {}", greeting.trim_end()));
+        return Err(trf!("Server greeting: {line}", line = greeting.trim_end()));
     }
     let mut tag = 0;
-    imap_cmd(s, &mut tag, &format!("LOGIN {} {}", imap_quote(&acct.username), imap_quote(password))).map_err(|e| format!("Login failed: {e}"))?;
+    imap_cmd(s, &mut tag, &format!("LOGIN {} {}", imap_quote(&acct.username), imap_quote(password))).map_err(|e| trf!("Login failed: {error}", error = e))?;
     imap_cmd(s, &mut tag, "SELECT INBOX")?;
     let uids = imap_uids(s, &mut tag)?;
     on(Event::Total(uids.len()));
@@ -602,7 +609,7 @@ fn imap_download(s: &mut Tls, tag: &mut u32, acct: &Account, uids: &[u32], prefi
         }
         let resp = imap_cmd(s, tag, &format!("UID FETCH {uid} BODY.PEEK[]"))?;
         let Some(raw) = resp.literals.into_iter().max_by_key(Vec::len) else { continue };
-        let path = save_eml(&acct.folder, &id, &raw).map_err(|e| format!("Save failed: {e}"))?;
+        let path = save_eml(&acct.folder, &id, &raw).map_err(|e| trf!("Save failed: {error}", error = e))?;
         on(Event::Saved { uid: id, path, raw });
     }
     Ok(())
@@ -694,7 +701,7 @@ pub fn check_address(addr: &str) -> Result<(), String> {
         Some((local, domain)) if !local.is_empty() && !domain.is_empty() && !addr.contains(bad) && !local.contains('@') && !domain.starts_with('.') && !domain.ends_with('.') => {
             Ok(())
         }
-        _ => Err(format!("Not a valid email address: {addr}")),
+        _ => Err(trf!("Not a valid email address: {addr}", addr = addr)),
     }
 }
 
@@ -753,14 +760,17 @@ fn mailbox(name: &str, addr: &str) -> String {
 /// (CRLF line endings; UTF-8 body in base64, wrapped at 76). Refuses CR, LF or NUL in any
 /// header value, invalid addresses, and no recipients.
 pub fn build_message(from_name: &str, from: &str, to: &[String], cc: &[String], subject: &str, body: &str, ts: i64) -> Result<(String, Vec<u8>), String> {
-    for (what, v) in [("Name", from_name), ("Subject", subject)] {
+    for (what, v) in [
+        (i18n::tr("Name must not contain line breaks or NUL characters."), from_name),
+        (i18n::tr("Subject must not contain line breaks or NUL characters."), subject),
+    ] {
         if v.contains(['\r', '\n', '\0']) {
-            return Err(format!("{what} must not contain line breaks or NUL characters."));
+            return Err(what.into());
         }
     }
     check_address(from)?;
     if to.is_empty() {
-        return Err("Add at least one recipient.".into());
+        return Err(i18n::tr("Add at least one recipient.").into());
     }
     for a in to.iter().chain(cc) {
         check_address(a)?;
@@ -814,12 +824,12 @@ pub fn smtp_reply(s: &mut impl BufRead) -> Result<(u16, String), String> {
         let line = read_line_max(s, MAX_LINE)?;
         total += line.len();
         if total > MAX_RESPONSE {
-            return Err(format!("{OVERSIZED} (a reply over {MAX_RESPONSE} bytes)"));
+            return Err(trf!("Server sent an oversized response (a reply over {max} bytes)", max = MAX_RESPONSE));
         }
         let line = String::from_utf8_lossy(&line);
         let line = line.trim_end_matches(['\r', '\n']);
         let code = line.get(..3).filter(|c| c.bytes().all(|b| b.is_ascii_digit())).and_then(|c| c.parse::<u16>().ok());
-        let Some(code) = code else { return Err(format!("Unexpected server reply: {line}")) };
+        let Some(code) = code else { return Err(trf!("Unexpected server reply: {line}", line = line)) };
         if !text.is_empty() {
             text.push('\n');
         }
@@ -827,7 +837,7 @@ pub fn smtp_reply(s: &mut impl BufRead) -> Result<(u16, String), String> {
         match line.as_bytes().get(3) {
             Some(b'-') => {}
             None | Some(b' ') => return Ok((code, text)),
-            Some(_) => return Err(format!("Unexpected server reply: {line}")),
+            Some(_) => return Err(trf!("Unexpected server reply: {line}", line = line)),
         }
     }
 }
@@ -836,7 +846,7 @@ pub fn smtp_reply(s: &mut impl BufRead) -> Result<(u16, String), String> {
 /// quotes the server.
 fn smtp_expect(s: &mut impl BufRead, class: u16, what: &str) -> Result<String, String> {
     let (code, text) = smtp_reply(s)?;
-    if code / 100 == class { Ok(text) } else { Err(format!("{what}: {code} {}", text.replace('\n', " "))) }
+    if code / 100 == class { Ok(text) } else { Err(format!("{}: {code} {}", i18n::tr(what), text.replace('\n', " "))) }
 }
 
 fn smtp_cmd<S: Read + Write>(s: &mut BufReader<S>, cmd: &str, class: u16, what: &str) -> Result<String, String> {
@@ -860,11 +870,11 @@ pub fn smtp_ehlo<S: Read + Write>(s: &mut BufReader<S>) -> Result<Vec<String>, S
 /// would otherwise be read as if they came over TLS).
 pub fn smtp_starttls<S: Read + Write>(s: &mut BufReader<S>, caps: &[String]) -> Result<(), String> {
     if !caps.iter().any(|c| c == "STARTTLS") {
-        return Err("The server does not offer STARTTLS. Try SSL/TLS on port 465.".into());
+        return Err(i18n::tr("The server does not offer STARTTLS. Try SSL/TLS on port 465.").into());
     }
     smtp_cmd(s, "STARTTLS", 2, "STARTTLS")?;
     if !s.buffer().is_empty() {
-        return Err("STARTTLS: the server sent data before TLS started".into());
+        return Err(i18n::tr("STARTTLS: the server sent data before TLS started").into());
     }
     Ok(())
 }
@@ -890,18 +900,18 @@ pub fn smtp_deliver<S: Read + Write>(s: &mut BufReader<S>, caps: &[String], user
             smtp_cmd(s, &base64(username.as_bytes()), 3, "AUTH")?;
             smtp_cmd(s, &base64(password.as_bytes()), 2, "AUTH")?;
         } else {
-            return Err(format!("The server offers no supported sign-in method ({})", mechs.join(" ")));
+            return Err(trf!("The server offers no supported sign-in method ({methods})", methods = mechs.join(" ")));
         }
         Ok(())
     };
-    login(s).map_err(|e| format!("Login failed: {e}"))?;
+    login(s).map_err(|e| trf!("Login failed: {error}", error = e))?;
     smtp_cmd(s, &format!("MAIL FROM:<{from}>"), 2, "MAIL FROM")?;
     for r in rcpts {
-        smtp_cmd(s, &format!("RCPT TO:<{r}>"), 2, &format!("Recipient {r} refused"))?;
+        smtp_cmd(s, &format!("RCPT TO:<{r}>"), 2, &trf!("Recipient {addr} refused", addr = r))?;
     }
     smtp_cmd(s, "DATA", 3, "DATA")?;
     let w = s.get_mut();
-    w.write_all(&dot_stuff(raw)).and_then(|_| w.flush()).map_err(|e| format!("Write failed: {e}"))?;
+    w.write_all(&dot_stuff(raw)).and_then(|_| w.flush()).map_err(|e| trf!("Write failed: {error}", error = e))?;
     smtp_expect(s, 2, "Message refused")?;
     let _ = smtp_cmd(s, "QUIT", 2, "QUIT");
     Ok(())
@@ -913,7 +923,7 @@ pub fn send_mail(acct: &Account, password: &str, rcpts: &[String], raw: &[u8]) -
     check_credentials(&acct.username, password)?;
     check_address(&acct.email)?;
     if acct.smtp_host.trim().is_empty() {
-        return Err("No outgoing server is set for this account (Settings › Accounts).".into());
+        return Err(i18n::tr("No outgoing server is set for this account (Settings › Accounts).").into());
     }
     let host = acct.smtp_host.trim();
     let tcp = tcp_connect(host, acct.smtp_port)?;
