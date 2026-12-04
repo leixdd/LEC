@@ -4,7 +4,7 @@
 
 mod view;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -323,9 +323,11 @@ impl Prefs {
 enum Section {
     Storage,
     Accounts,
+    Mcp,
 }
 
-const SECTIONS: [(Section, &str, &str); 2] = [(Section::Storage, "storage", "Storage"), (Section::Accounts, "accounts", "Accounts")];
+const SECTIONS: [(Section, &str, &str); 3] =
+    [(Section::Storage, "storage", "Storage"), (Section::Accounts, "accounts", "Accounts"), (Section::Mcp, "mcp", "MCP")];
 
 // ---------- Bounce grouping ----------
 
@@ -447,6 +449,9 @@ pub struct State {
     storage: Option<Result<db::StorageInfo, String>>,
     /// Bumped per calculation, so an older result never replaces a newer one.
     storage_gen: u64,
+    /// Settings › MCP: the server is on, and the account ids it exposes.
+    mcp_enabled: bool,
+    mcp_accounts: HashSet<i64>,
     /// The narrow layout's sidebar drawer is open.
     drawer: bool,
     /// The local day the list's row times were drawn on; a new day bumps `version`.
@@ -521,6 +526,8 @@ impl State {
             section: Section::Storage,
             storage: None,
             storage_gen: 0,
+            mcp_enabled: false,
+            mcp_accounts: HashSet::new(),
             drawer: false,
             day: 0,
             offset_hour: 0,
@@ -1119,6 +1126,55 @@ impl State {
         self.prefs_open = true;
         self.drawer = false;
         self.refresh_storage();
+        self.load_mcp();
+    }
+
+    /// Reads Settings › MCP from the database.
+    fn load_mcp(&mut self) {
+        let Some(conn) = &self.db else { return };
+        let res = crate::mcp::settings(conn);
+        if let Some((on, ids)) = self.report(res) {
+            self.mcp_enabled = on;
+            self.mcp_accounts = ids;
+        }
+    }
+
+    /// Saves Settings › MCP; the `--mcp` server reads it on every tool call.
+    fn save_mcp(&mut self) {
+        let Some(conn) = &self.db else { return };
+        let mut ids: Vec<i64> = self.mcp_accounts.iter().copied().collect();
+        ids.sort();
+        let ids = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let res = db::set_setting(conn, crate::mcp::ENABLED_KEY, if self.mcp_enabled { "1" } else { "0" })
+            .and_then(|_| db::set_setting(conn, crate::mcp::ACCOUNTS_KEY, &ids));
+        self.report(res);
+    }
+
+    fn toggle_mcp(&mut self) {
+        self.mcp_enabled = !self.mcp_enabled;
+        self.save_mcp();
+    }
+
+    fn toggle_mcp_account(&mut self, id: i64) {
+        if !self.mcp_accounts.remove(&id) {
+            self.mcp_accounts.insert(id);
+        }
+        self.save_mcp();
+    }
+
+    /// The client config for Settings › MCP: this binary's absolute path and `--mcp`.
+    fn mcp_config(&self) -> String {
+        let exe = std::env::current_exe().map_or_else(|_| "local-email-client".into(), |p| p.display().to_string());
+        crate::mcp::client_config(&exe)
+    }
+
+    fn copy_mcp_config(&mut self, tx: &mut Tx) {
+        // ponytail: shares the code card's "Copied ✓" timer; the reader is hidden behind the modal.
+        tx.copy_then(self.mcp_config(), |s: &mut State, res, _| {
+            if res.is_ok() {
+                s.copied = Some(None);
+            }
+        });
     }
 
     /// Another account already using this email with this protocol, or this folder: the
@@ -1871,6 +1927,18 @@ fn scene_account_settings(s: &mut State) {
     s.show_settings = true;
 }
 
+/// Two accounts with Settings › MCP open: MCP on, the Work account exposed.
+fn scene_settings_mcp(s: &mut State) {
+    scene_two_accounts(s);
+    if let Some(id) = s.accounts.first().map(|a| a.cfg.id) {
+        s.mcp_enabled = true;
+        s.mcp_accounts = HashSet::from([id]);
+        s.save_mcp();
+    }
+    s.open_prefs();
+    s.section = Section::Mcp;
+}
+
 /// The redesign mailbox with Account settings open in edit mode.
 fn scene_account_edit(s: &mut State) {
     scene_redesign(s);
@@ -1891,6 +1959,7 @@ const SCENES: &[Scene] = &[
     ("account-settings", scene_account_settings),
     ("account-edit", scene_account_edit),
     ("remove-account", scene_remove_account),
+    ("settings-mcp", scene_settings_mcp),
 ];
 
 /// Height of the app-drawn titlebar band, in points.

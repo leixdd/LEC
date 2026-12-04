@@ -725,6 +725,7 @@ fn prefs_dialog(s: &State, p: &Pal) -> El {
     let page = match s.section {
         Section::Storage => storage_page(s, p),
         Section::Accounts => accounts_page(s, p),
+        Section::Mcp => mcp_page(s, p),
     };
     col().key("settings-dialog").role("dialog").label("Settings").w_full().max_w(760.0).h(500.0).radius(12.0).fill(p.side).border(1.0, p.line)
         .modal(true, close)
@@ -811,6 +812,48 @@ fn accounts_page(s: &State, p: &Pal) -> El {
             .child(p.button(&format!("btn-edit-account-{id}"), "Edit…", false).on_press(move |s: &mut State| s.edit_account(id))));
     }
     page
+}
+
+/// A checkbox row: a box with a tick, then the label.
+fn checkbox(p: &Pal, key: &str, label: &str, on: bool) -> El {
+    row().key(key).role("checkbox").label(label).checked(on).focusable(true).w_full().gap(10.0).padding(8.0).radius(6.0).hover(p.hover)
+        .child(el().size(18.0, 18.0).radius(4.0).center().border(1.0, if on { p.accent } else { p.line }).fill(if on { p.accent } else { p.bg }).a11y_hidden()
+            .child(text(if on { "✓" } else { "" }).font(SMALL).color(p.on_accent)))
+        .child(text(label.to_string()).font(BODY).color(p.text).grow(1.0).min_w(0.0).truncate())
+}
+
+/// Settings › MCP: the read-only MCP server's switch, the accounts it may read, and the
+/// config an MCP client needs to start it.
+fn mcp_page(s: &State, p: &Pal) -> El {
+    let on = s.mcp_enabled;
+    let switch = row().key("mcp-enabled").role("switch").label("Enable MCP server").checked(on).focusable(true).w_full().gap(10.0).padding(8.0).radius(6.0)
+        .hover(p.hover)
+        .on_press(|s: &mut State| s.toggle_mcp())
+        .child(text("Enable MCP server").font(STRONG).color(p.text).grow(1.0))
+        .child(row().w(36.0).h(20.0).radius(10.0).padding(2.0).fill(if on { p.accent } else { p.line }).a11y_hidden()
+            .child(el().w(if on { 16.0 } else { 0.0 }))
+            .child(el().size(16.0, 16.0).radius(8.0).fill(p.bg)));
+    let mut page = col().key("settings-mcp").w_full().padding(20.0).gap(14.0).child(p.t("MCP", HEAD))
+        .child(p.m("Lets LLM agents (Claude Desktop, Claude Code and other MCP clients) read the mail of the accounts ticked below. Read-only: agents cannot send, delete, move, flag or mark mail read.", SMALL).wrap())
+        .child(switch)
+        .child(p.m("ACCOUNTS AGENTS CAN READ", SECTION));
+    if s.accounts.is_empty() {
+        page = page.child(p.m("No accounts yet.", BODY).key("mcp-accounts-empty"));
+    }
+    for a in &s.accounts {
+        let id = a.cfg.id;
+        page = page.child(checkbox(p, &format!("mcp-account-{id}"), &format!("{} · {}", a.cfg.name, a.cfg.email), s.mcp_accounts.contains(&id))
+            .on_press(move |s: &mut State| s.toggle_mcp_account(id)));
+    }
+    if !on {
+        page = page.child(p.m("The server is off: agents see no accounts.", SMALL).key("mcp-off-note"));
+    }
+    page = page.child(p.m("CLIENT CONFIG", SECTION));
+    let copied = s.copied.is_some();
+    page.child(row().w_full().gap(8.0)
+            .child(p.m("Add this to your MCP client's config. It starts this app as a server (no window).", SMALL).grow(1.0).min_w(0.0).wrap())
+            .child(p.button("btn-mcp-copy", if copied { "Copied ✓" } else { "Copy config" }, false).on_press_tx(|s: &mut State, tx| s.copy_mcp_config(tx))))
+        .child(text(s.mcp_config()).key("mcp-config").font(MONO_BODY).color(p.text).selectable(true).wrap().w_full().padding(10.0).radius(6.0).fill(p.bg).border(1.0, p.line))
 }
 
 /// The compose modal: To, Cc, Subject and a plain-text body.
