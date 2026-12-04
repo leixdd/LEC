@@ -118,14 +118,27 @@ fn now() -> i64 {
 /// Headless runs without the override get a private in-memory database, so they never
 /// touch the real one.
 pub fn default_location() -> Location {
+    if std::env::var_os("LOCAL_EMAIL_CLIENT_DB").is_none() && rune::is_headless() {
+        return memory_location();
+    }
+    file_location()
+}
+
+/// `$LOCAL_EMAIL_CLIENT_DB`, or `~/Library/Application Support/local-email-client/mail.db`,
+/// headless or not (the `--mcp` server always reads the real database).
+pub fn file_location() -> Location {
     if let Some(p) = std::env::var_os("LOCAL_EMAIL_CLIENT_DB") {
         return p.to_string_lossy().into_owned();
     }
-    if rune::is_headless() {
-        return memory_location();
-    }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     home.join("Library/Application Support/local-email-client/mail.db").to_string_lossy().into_owned()
+}
+
+/// Opens the database at `loc` read-only: no file is created and no schema is migrated.
+pub fn open_read_only(loc: &str) -> Result<Connection> {
+    let conn = Connection::open_with_flags(loc, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    Ok(conn)
 }
 
 /// A fresh in-memory database shared by every connection this process opens on it
