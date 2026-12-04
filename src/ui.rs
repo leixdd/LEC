@@ -438,8 +438,9 @@ pub struct State {
     open: Option<Detail>,
     top_senders: Vec<(String, String, i64)>,
     undo: Option<Undo>,
-    /// "Copied ✓" since this poll time (`Some(None)` until `poll` stamps it).
+    /// "Copied ✓" since this poll time (`Some(None)` until `poll` stamps it), on the button `copied_key`.
     copied: Option<Option<f64>>,
+    copied_key: &'static str,
     show_source: bool,
     show_settings: bool,
     /// The app Settings modal (the gear) and its open section.
@@ -520,6 +521,7 @@ impl State {
             top_senders: Vec::new(),
             undo: None,
             copied: None,
+            copied_key: "",
             show_source: false,
             show_settings: false,
             prefs_open: false,
@@ -813,11 +815,7 @@ impl State {
 
     fn copy_code(&mut self, tx: &mut Tx) {
         let Some(code) = self.open.as_ref().and_then(|d| d.row.code.clone()) else { return };
-        tx.copy_then(code, |s: &mut State, res, _| {
-            if res.is_ok() {
-                s.copied = Some(None);
-            }
-        });
+        copy(tx, code, "btn-copy-code");
     }
 
     /// The stats job, debounced: runs on a background thread 400 ms after the last local change.
@@ -1169,12 +1167,12 @@ impl State {
     }
 
     fn copy_mcp_config(&mut self, tx: &mut Tx) {
-        // ponytail: shares the code card's "Copied ✓" timer; the reader is hidden behind the modal.
-        tx.copy_then(self.mcp_config(), |s: &mut State, res, _| {
-            if res.is_ok() {
-                s.copied = Some(None);
-            }
-        });
+        copy(tx, self.mcp_config(), "btn-mcp-copy");
+    }
+
+    /// Whether the button `key` shows "Copied ✓".
+    fn copied(&self, key: &str) -> bool {
+        self.copied.is_some() && self.copied_key == key
     }
 
     /// Another account already using this email with this protocol, or this folder: the
@@ -1991,6 +1989,17 @@ pub fn app() -> App<State> {
             }
         });
     })
+}
+
+/// Copies `text`, then shows "Copied ✓" on the button `key`.
+// ponytail: one timer for all copy buttons; a new copy moves the label to the newer button.
+fn copy(tx: &mut Tx, text: String, key: &'static str) {
+    tx.copy_then(text, move |s: &mut State, res, _| {
+        if res.is_ok() {
+            s.copied = Some(None);
+            s.copied_key = key;
+        }
+    });
 }
 
 #[cfg(test)]

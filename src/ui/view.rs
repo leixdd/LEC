@@ -460,7 +460,7 @@ fn reader(s: &State, p: &Pal) -> El {
             let mins = ((exp - m.ts) / 60).max(0);
             card = card.child(p.m(format!("Valid {mins} minutes · expires {}", fmt_clock(exp, s.utc_offset)), SMALL).key("code-expiry"));
         }
-        let copied = s.copied.is_some();
+        let copied = s.copied("btn-copy-code");
         card = card.child(row().child(p.button("btn-copy-code", if copied { "Copied ✓" } else { "Copy code" }, true).on_press_tx(|s: &mut State, tx| s.copy_code(tx))));
         content = content.child(card);
     }
@@ -849,11 +849,16 @@ fn mcp_page(s: &State, p: &Pal) -> El {
         page = page.child(p.m("The server is off: agents see no accounts.", SMALL).key("mcp-off-note"));
     }
     page = page.child(p.m("CLIENT CONFIG", SECTION));
-    let copied = s.copied.is_some();
     page.child(row().w_full().gap(8.0)
             .child(p.m("Add this to your MCP client's config. It starts this app as a server (no window).", SMALL).grow(1.0).min_w(0.0).wrap())
-            .child(p.button("btn-mcp-copy", if copied { "Copied ✓" } else { "Copy config" }, false).on_press_tx(|s: &mut State, tx| s.copy_mcp_config(tx))))
+            .child(p.button("btn-mcp-copy", if s.copied("btn-mcp-copy") { "Copied ✓" } else { "Copy config" }, false).on_press_tx(|s: &mut State, tx| s.copy_mcp_config(tx))))
         .child(text(s.mcp_config()).key("mcp-config").font(MONO_BODY).color(p.text).selectable(true).wrap().w_full().padding(10.0).radius(6.0).fill(p.bg).border(1.0, p.line))
+        .child(p.m("AGENT PROMPT", SECTION))
+        .child(row().w_full().gap(8.0)
+            .child(p.m("Give this to your agent so it knows the tools, the search syntax and the limits.", SMALL).grow(1.0).min_w(0.0).wrap())
+            .child(p.button("btn-mcp-copy-prompt", if s.copied("btn-mcp-copy-prompt") { "Copied ✓" } else { "Copy prompt" }, false)
+                .on_press_tx(|_: &mut State, tx| super::copy(tx, crate::mcp::AGENT_PROMPT.into(), "btn-mcp-copy-prompt"))))
+        .child(text(crate::mcp::AGENT_PROMPT).key("mcp-prompt").font(MONO_BODY).color(p.text).selectable(true).wrap().w_full().padding(10.0).radius(6.0).fill(p.bg).border(1.0, p.line))
 }
 
 /// The compose modal: To, Cc, Subject and a plain-text body.
