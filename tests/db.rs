@@ -658,3 +658,80 @@ fn moving_the_download_folder_never_duplicates_or_redownloads() {
     assert_eq!(db::query(&conn, &q).unwrap().1, 3);
     assert!(old.join("1.eml").is_file() && old.join("2.eml").is_file(), "old files are left alone");
 }
+
+// ---------- Removing an account ----------
+
+#[test]
+fn removing_an_account_cascades_and_leaves_the_others() {
+    let s = Scratch::new("remove");
+    let conn = s.db();
+    let gone = db::insert_account(&conn, &account("old@example.com", Protocol::Pop3, &s.0.join("old"))).unwrap();
+    let kept = db::insert_account(&conn, &account("new@example.com", Protocol::Imap, &s.0.join("new"))).unwrap();
+    for (acct, uid) in [(gone, "1"), (gone, "sent-2"), (kept, "1")] {
+        let d = Derived { message_id: format!("<{acct}-{uid}@x>"), ..Derived::default() };
+        db::insert_derived(&conn, acct, uid, &s.0.join(format!("{acct}/{uid}.eml")), &d).unwrap();
+    }
+    db::refresh_stats(&conn, gone).unwrap();
+    db::refresh_stats(&conn, kept).unwrap();
+    let paths = db::delete_account(&conn, gone).unwrap();
+    assert_eq!(paths, [s.0.join(format!("{gone}/1.eml")), s.0.join(format!("{gone}/sent-2.eml"))]);
+    let count = |sql: &str, id: i64| conn.query_row(sql, [id], |r| r.get::<_, i64>(0)).unwrap();
+    for sql in ["SELECT count(*) FROM accounts WHERE id = ?1", "SELECT count(*) FROM messages WHERE account_id = ?1", "SELECT count(*) FROM account_stats WHERE account_id = ?1"] {
+        assert_eq!(count(sql, gone), 0, "{sql}");
+        assert_eq!(count(sql, kept), 1, "{sql} for the other account");
+    }
+    assert!(db::delete_account(&conn, gone).is_err(), "removing twice is an error");
+    // accounts.json cannot bring it back.
+    let json = s.0.join("accounts.json");
+    fs::write(&json, r#"[{"name":"Old","email":"old@example.com","protocol":"Pop3","host":"pop.example.com","port":995,"username":"old","folder":"/tmp/old"}]"#).unwrap();
+    assert_eq!(db::import_accounts_json(&conn, &json).unwrap(), 0);
+    assert_eq!(db::accounts(&conn).unwrap().len(), 1);
+}
+
+#[test]
+fn removing_refuses_a_connection_without_foreign_keys() {
+    let s = Scratch::new("remove-fk");
+    let id = db::insert_account(&s.db(), &account("me@example.com", Protocol::Imap, &s.0)).unwrap();
+    let raw = Connection::open(s.0.join("mail.db")).unwrap();
+    raw.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    assert!(db::delete_account(&raw, id).is_err());
+    assert_eq!(db::accounts(&s.db()).unwrap().len(), 1, "nothing was deleted");
+}
+
+#[test]
+fn only_listed_files_inside_the_folder_are_deleted() {
+    let s = Scratch::new("remove-files");
+    let folder = s.0.join("mail");
+    let outside = s.0.join("elsewhere");
+    fs::create_dir_all(folder.join("sub")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    for f in ["1.eml", "2.eml", "2.eml.part", "sub/3.eml", "foreign.eml", "notes.txt"] {
+        fs::write(folder.join(f), b"x").unwrap();
+    }
+    fs::write(outside.join("9.eml"), b"x").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.join("9.eml"), folder.join("link.eml")).unwrap();
+    let listed = [
+        folder.join("1.eml"),
+        folder.join("2.eml"),
+        folder.join("sub/3.eml"),
+        folder.join("missing.eml"),
+        outside.join("9.eml"),
+        folder.join("../elsewhere/9.eml"),
+        folder.join("link.eml"),
+        folder.clone(),
+    ];
+    let (deleted, problems) = local_email_client::delete_message_files(&folder, &listed);
+    assert_eq!(deleted, 4, "1.eml, 2.eml, its .part and sub/3.eml: {problems:?}");
+    for gone in ["1.eml", "2.eml", "2.eml.part", "sub/3.eml"] {
+        assert!(!folder.join(gone).exists(), "{gone} should be deleted");
+    }
+    for kept in ["foreign.eml", "notes.txt", "link.eml"] {
+        assert!(fs::symlink_metadata(folder.join(kept)).is_ok(), "{kept} must survive");
+    }
+    assert!(folder.is_dir() && folder.join("sub").is_dir(), "folders are never removed");
+    assert!(outside.join("9.eml").is_file(), "a file outside the folder is never deleted");
+    assert_eq!(problems.iter().filter(|p| p.starts_with("Kept")).count(), 4, "{problems:?}");
+    // A missing folder is not an error, and deletes nothing.
+    assert_eq!(local_email_client::delete_message_files(&s.0.join("nope"), &listed).0, 0);
+}

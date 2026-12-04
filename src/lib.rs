@@ -300,6 +300,46 @@ pub fn load_password(acct: &Account) -> Result<String, String> {
     }
 }
 
+/// Removes the account's password from the Keychain (nothing stored is not an error). Blocks.
+pub fn delete_password(acct: &Account) -> Result<(), String> {
+    rune::credentials::Credentials::system().delete(&acct.service).map_err(|e| format!("Could not remove the saved password: {e}"))
+}
+
+/// Deletes the message files `paths` (as the account's rows list them) and any `.part`
+/// leftover of each, but only regular files inside `folder` (both canonicalized, so `..`
+/// and symlinks cannot reach outside). Never removes a directory or any other file. A
+/// missing file is fine. Returns how many files were deleted and a line per file kept or
+/// failed.
+pub fn delete_message_files(folder: &Path, paths: &[PathBuf]) -> (usize, Vec<String>) {
+    let (mut deleted, mut problems) = (0, Vec::new());
+    let Ok(root) = folder.canonicalize() else {
+        // No folder: no file of it is left to delete.
+        return (0, problems);
+    };
+    for path in paths {
+        let part = PathBuf::from(format!("{}.part", path.display()));
+        for (p, listed) in [(path, true), (&part, false)] {
+            let Ok(meta) = std::fs::symlink_metadata(p) else { continue };
+            let inside = p.canonicalize().is_ok_and(|c| c.starts_with(&root) && c != root);
+            if !inside {
+                if listed {
+                    problems.push(format!("Kept (outside {}): {}", folder.display(), p.display()));
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                problems.push(format!("Kept (not a regular file): {}", p.display()));
+                continue;
+            }
+            match std::fs::remove_file(p) {
+                Ok(()) => deleted += 1,
+                Err(e) => problems.push(format!("Could not delete {}: {e}", p.display())),
+            }
+        }
+    }
+    (deleted, problems)
+}
+
 // ---------- Fetching ----------
 
 /// Progress reported by [`fetch`].

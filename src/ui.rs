@@ -152,6 +152,20 @@ impl AccountEdit {
     }
 }
 
+/// The "Remove account" confirmation.
+pub struct RemoveConfirm {
+    id: i64,
+    /// Messages shown for the account (inbox and sent).
+    messages: i64,
+    /// Message files its rows list.
+    files: usize,
+    /// Also delete those files (off by default).
+    delete_files: bool,
+    /// The removal is running: the dialog stays and its buttons are disabled.
+    removing: bool,
+    error: Option<String>,
+}
+
 /// An account added with the Google tile: Gmail's incoming server, signing in as its email.
 fn is_google(a: &Account) -> bool {
     a.host.eq_ignore_ascii_case(a.protocol.gmail_host()) && a.username.eq_ignore_ascii_case(&a.email)
@@ -455,6 +469,10 @@ pub struct State {
     edit: Option<AccountEdit>,
     /// Receives edits that arrive after the edit form closed.
     edit_sink: TextEdit,
+    /// The Remove account confirmation is open.
+    remove: Option<RemoveConfirm>,
+    /// The last removal's outcome, shown in the sidebar.
+    removed_note: Option<String>,
 }
 
 /// Whether this run asks for a `--scene` (rune applies scenes to windowed runs too).
@@ -515,6 +533,8 @@ impl State {
             sent_note: None,
             edit: None,
             edit_sink: TextEdit::new(""),
+            remove: None,
+            removed_note: None,
         };
         match db::open(&s.loc) {
             Ok(conn) => {
@@ -1113,6 +1133,143 @@ impl State {
             .map(|other| (format!("That folder is already used by {}. Choose another folder.", other.name), "acct-folder"))
     }
 
+    /// Why account `id` cannot be removed right now: something is running for it.
+    fn remove_blocked(&self, id: i64) -> Option<&'static str> {
+        let a = self.accounts.iter().find(|a| a.cfg.id == id)?;
+        if a.fetching || a.refetch.is_some() {
+            Some("Wait for the current fetch to finish.")
+        } else if self.compose.sending {
+            Some("Wait for the message to finish sending.")
+        } else if self.edit.as_ref().is_some_and(|e| e.saving) || self.form.saving {
+            Some("Wait for the save to finish.")
+        } else {
+            None
+        }
+    }
+
+    /// Opens the Remove account confirmation for the selected account.
+    fn open_remove(&mut self) {
+        let Some(a) = self.account() else { return };
+        let id = a.cfg.id;
+        if self.edit.is_some() || self.remove_blocked(id).is_some() {
+            return;
+        }
+        let messages = a.stats.downloaded + a.stats.sent;
+        let files = self.db.as_ref().map_or(Ok(Vec::new()), |c| db::message_paths(c, id));
+        let Some(files) = self.report(files) else { return };
+        self.remove = Some(RemoveConfirm { id, messages, files: files.len(), delete_files: false, removing: false, error: None });
+    }
+
+    /// Cancel, Escape or a click outside: closes the confirmation (not while removing).
+    fn cancel_remove(&mut self) {
+        if !self.remove.as_ref().is_some_and(|r| r.removing) {
+            self.remove = None;
+        }
+    }
+
+    fn toggle_remove_files(&mut self) {
+        if let Some(r) = self.remove.as_mut().filter(|r| !r.removing) {
+            r.delete_files = !r.delete_files;
+        }
+    }
+
+    /// Removes the account on a background thread: its row (and by cascade its stats and
+    /// messages), its Keychain password, and, if asked, its message files. Scenes and
+    /// headless runs never touch the Keychain.
+    fn confirm_remove(&mut self) {
+        let Some(r) = self.remove.as_ref().filter(|r| !r.removing) else { return };
+        let (id, delete_files) = (r.id, r.delete_files);
+        if let Some(why) = self.remove_blocked(id) {
+            if let Some(r) = &mut self.remove {
+                r.error = Some(why.into());
+            }
+            return;
+        }
+        let Some(acct) = self.accounts.iter().find(|a| a.cfg.id == id).map(|a| a.cfg.clone()) else { return };
+        let offline = self.scene || rune::is_headless();
+        let loc = self.loc.clone();
+        let work = move || -> Result<(usize, Vec<String>), String> {
+            let conn = db::open(&loc).map_err(|e| format!("Could not open the mail database: {e}"))?;
+            let paths = db::delete_account(&conn, id).map_err(|e| format!("Could not remove the account: {e}"))?;
+            let mut problems = Vec::new();
+            if !offline && let Err(e) = crate::delete_password(&acct) {
+                problems.push(e);
+            }
+            let mut deleted = 0;
+            if delete_files {
+                let (n, more) = crate::delete_message_files(&acct.folder, &paths);
+                deleted = n;
+                problems.extend(more);
+            }
+            Ok((deleted, problems))
+        };
+        if let Some(r) = &mut self.remove {
+            r.removing = true;
+            r.error = None;
+        }
+        let Some(h) = self.handle.clone().filter(|_| !rune::is_headless()) else {
+            let res = work();
+            return self.finish_remove(id, res);
+        };
+        let spawned = rune::task::spawn("remove-account", move || {
+            let res = work();
+            h.update(move |s, _| s.finish_remove(id, res));
+        });
+        if let Err(e) = spawned
+            && let Some(r) = &mut self.remove
+        {
+            r.removing = false;
+            r.error = Some(format!("Could not start: {e}"));
+        }
+    }
+
+    /// After a removal: drops everything held for the account, closes the dialogs and selects
+    /// the next account (or none). An error keeps the confirmation open with it.
+    fn finish_remove(&mut self, id: i64, res: Result<(usize, Vec<String>), String>) {
+        let (deleted, problems) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(r) = &mut self.remove {
+                    r.removing = false;
+                    r.error = Some(e);
+                }
+                return;
+            }
+        };
+        let at = self.accounts.iter().position(|a| a.cfg.id == id);
+        let label = at.map_or(String::new(), |i| self.accounts[i].cfg.email.clone());
+        let files = self.remove.as_ref().is_some_and(|r| r.delete_files);
+        self.remove = None;
+        self.edit = None;
+        self.show_settings = false;
+        self.show_source = false;
+        self.open = None;
+        self.undo = None;
+        self.stats_gen.remove(&id);
+        if !self.compose.sending {
+            self.compose = Compose::default();
+        }
+        self.search = TextEdit::new("");
+        self.search_seen.clear();
+        self.search_due = None;
+        self.applied_search.clear();
+        self.reload_accounts();
+        let mut note = format!("Removed {label}.");
+        if files {
+            note += &format!(" Deleted {deleted} file{}.", if deleted == 1 { "" } else { "s" });
+        }
+        if !problems.is_empty() {
+            note += &format!(" {} problem{}: {}", problems.len(), if problems.len() == 1 { "" } else { "s" }, problems.join("; "));
+        }
+        self.removed_note = Some(note);
+        if self.accounts.is_empty() {
+            self.selected = None;
+            self.reload_rows();
+        } else {
+            self.select(at.unwrap_or(0).min(self.accounts.len() - 1));
+        }
+    }
+
     /// Settings › Accounts → "Edit…": shows that account's settings dialog in edit mode.
     fn edit_account(&mut self, id: i64) {
         let Some(i) = self.accounts.iter().position(|a| a.cfg.id == id) else { return };
@@ -1701,6 +1858,13 @@ fn scene_compose(s: &mut State) {
     s.open_compose();
 }
 
+/// The redesign mailbox with the Remove account confirmation open.
+fn scene_remove_account(s: &mut State) {
+    scene_redesign(s);
+    s.show_settings = true;
+    s.open_remove();
+}
+
 /// The redesign mailbox with Account settings open (read-only).
 fn scene_account_settings(s: &mut State) {
     scene_redesign(s);
@@ -1726,6 +1890,7 @@ const SCENES: &[Scene] = &[
     ("compose", scene_compose),
     ("account-settings", scene_account_settings),
     ("account-edit", scene_account_edit),
+    ("remove-account", scene_remove_account),
 ];
 
 /// Height of the app-drawn titlebar band, in points.
@@ -2038,6 +2203,57 @@ mod tests {
         s.edit.as_mut().unwrap().port = TextEdit::new("143");
         s.save_edit(None);
         assert_eq!(s.accounts[0].refetch, None);
+    }
+
+    #[test]
+    fn removing_selects_the_next_account_and_waits_for_a_fetch() {
+        let (mut s, dir) = offline_state("remove");
+        let conn = s.db.as_ref().unwrap();
+        let second = db::insert_account(conn, &demo_account("Two", "two@example.org", Protocol::Pop3, "pop.example.org", dir.join("two"))).unwrap();
+        let path = crate::save_eml(&dir, "1", b"Subject: hi\r\nMessage-ID: <1@x>\r\n\r\nbody").unwrap();
+        std::fs::write(dir.join("keep.txt"), b"x").unwrap();
+        db::insert_message(conn, s.accounts[0].cfg.id, "1", &path, &std::fs::read(&path).unwrap()).unwrap();
+        s.reload_accounts();
+        s.select(0);
+        let first = s.accounts[0].cfg.id;
+
+        // While a fetch runs, Remove is refused.
+        s.accounts[0].fetching = true;
+        assert_eq!(s.remove_blocked(first), Some("Wait for the current fetch to finish."));
+        s.show_settings = true;
+        s.open_remove();
+        assert!(s.remove.is_none());
+        s.accounts[0].fetching = false;
+        s.open_remove();
+        let r = s.remove.as_ref().unwrap();
+        assert_eq!((r.id, r.files, r.delete_files), (first, 1, false));
+        // A fetch that starts meanwhile still blocks the confirm.
+        s.accounts[0].fetching = true;
+        s.confirm_remove();
+        assert!(s.remove.as_ref().unwrap().error.as_deref().is_some_and(|e| e.contains("fetch")));
+        assert_eq!(s.accounts.len(), 2);
+        s.accounts[0].fetching = false;
+        s.cancel_remove();
+        assert!(s.remove.is_none() && s.show_settings, "cancel keeps the settings dialog");
+
+        // Remove with the files: the next account is selected, state for the old one is gone.
+        s.set_search("hi");
+        s.open_remove();
+        s.toggle_remove_files();
+        s.confirm_remove();
+        assert!(s.remove.is_none() && !s.show_settings && s.open.is_none());
+        assert_eq!(s.accounts.iter().map(|a| a.cfg.id).collect::<Vec<_>>(), [second]);
+        assert_eq!((s.selected, &*s.search.text, s.applied_search.as_str()), (Some(0), "", ""));
+        assert!(s.removed_note.as_deref().is_some_and(|n| n.contains("Deleted 1 file")));
+        assert!(!path.exists() && dir.join("keep.txt").exists() && dir.is_dir());
+
+        // Removing the last account leaves the empty state.
+        s.show_settings = true;
+        s.open_remove();
+        s.confirm_remove();
+        assert!(s.accounts.is_empty() && s.selected.is_none() && s.rows.is_empty());
+        assert!(s.removed_note.as_deref().is_some_and(|n| !n.contains("Deleted")), "files kept when not asked");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
