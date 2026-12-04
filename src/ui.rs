@@ -12,12 +12,14 @@ use rune::{App, AppHandle, AppSpec, Key, KeyEvent, PopupMenu, TextEdit, Tx};
 use rusqlite::Connection;
 
 use crate::db::{self, DateRange, Detail, Location, Query, Row, Sort, Stats, View};
+use crate::i18n::{self, Lang, LangPref, pl, tr};
 use crate::{Account, Event, GMAIL_SMTP, Protocol, Security, config_path, fetch, is_downloaded, load_password, save_password, smtp_defaults};
 
 pub struct AccountView {
     pub cfg: Account,
     pub stats: Stats,
     pub fetching: bool,
+    /// An English key ("Up to date", "Syncing…"), translated when shown.
     pub status: String,
     pub error: Option<String>,
     /// The account's sign-in changed during a fetch: fetch again when it ends, with this
@@ -191,14 +193,14 @@ fn pick_security(port: &mut TextEdit, security: &mut Security, to: Security) {
 fn parse_smtp(host: &str, port: &str) -> Result<(String, u16), String> {
     let host = host.trim();
     if host.is_empty() {
-        return Err("Please fill in the outgoing (SMTP) server.".into());
+        return Err(tr("Please fill in the outgoing (SMTP) server.").into());
     }
     if host.contains(|c: char| c.is_whitespace() || c.is_control() || c == '/' || c == '@') {
-        return Err(format!("Not a valid server name: {host}"));
+        return Err(trf!("Not a valid server name: {host}", host = host));
     }
     match port.trim().parse::<u16>() {
         Ok(p) if p > 0 => Ok((host.to_string(), p)),
-        _ => Err("The outgoing port must be a number from 1 to 65535.".into()),
+        _ => Err(tr("The outgoing port must be a number from 1 to 65535.").into()),
     }
 }
 
@@ -206,9 +208,9 @@ fn parse_smtp(host: &str, port: &str) -> Result<(String, u16), String> {
 /// to the Sent folder.
 fn save_sent_copy(conn: &Connection, acct: &Account, raw: &[u8]) -> Result<(), String> {
     let uid = format!("local-{}-{}", unix_now(), &crate::random_token()[..12]);
-    let path = crate::save_eml(&acct.folder, &uid, raw).map_err(|e| format!("Could not save the sent copy: {e}"))?;
-    db::insert_message(conn, acct.id, &uid, &path, raw).map_err(|e| format!("Could not store the sent copy: {e}"))?;
-    db::refresh_stats(conn, acct.id).map_err(|e| format!("Database error: {e}"))
+    let path = crate::save_eml(&acct.folder, &uid, raw).map_err(|e| trf!("Could not save the sent copy: {error}", error = e))?;
+    db::insert_message(conn, acct.id, &uid, &path, raw).map_err(|e| trf!("Could not store the sent copy: {error}", error = e))?;
+    db::refresh_stats(conn, acct.id).map_err(|e| trf!("Database error: {error}", error = e))
 }
 
 // ---------- Preferences (persisted in the settings table) ----------
@@ -227,6 +229,7 @@ pub struct Prefs {
     pub sort: Sort,
     pub group_bounces: bool,
     pub accent: String,
+    pub language: LangPref,
 }
 
 impl Default for Prefs {
@@ -241,6 +244,7 @@ impl Default for Prefs {
             sort: Sort::Newest,
             group_bounces: true,
             accent: DEFAULT_ACCENT.into(),
+            language: LangPref::System,
         }
     }
 }
@@ -296,6 +300,9 @@ impl Prefs {
         if let Some(a) = get("accent")?.filter(|a| rune::color::hex(a).is_some()) {
             p.accent = a;
         }
+        if let Some(l) = get(i18n::LANGUAGE_KEY)?.and_then(|l| LangPref::from_id(&l)) {
+            p.language = l;
+        }
         Ok(p)
     }
 
@@ -311,6 +318,7 @@ impl Prefs {
             ("filter_hide_bounces", b(self.hide_bounces)),
             ("group_bounces", b(self.group_bounces)),
             ("accent", &self.accent),
+            (i18n::LANGUAGE_KEY, self.language.id()),
         ] {
             db::set_setting(conn, k, v)?;
         }
@@ -323,11 +331,16 @@ impl Prefs {
 enum Section {
     Storage,
     Accounts,
+    Language,
     Mcp,
 }
 
-const SECTIONS: [(Section, &str, &str); 3] =
-    [(Section::Storage, "storage", "Storage"), (Section::Accounts, "accounts", "Accounts"), (Section::Mcp, "mcp", "MCP")];
+const SECTIONS: [(Section, &str, &str); 4] = [
+    (Section::Storage, "storage", "Storage"),
+    (Section::Accounts, "accounts", "Accounts"),
+    (Section::Language, "language", "Language"),
+    (Section::Mcp, "mcp", "MCP"),
+];
 
 // ---------- Bounce grouping ----------
 
@@ -363,25 +376,34 @@ pub fn list_items(rows: &[Row], view: View, group: bool, expanded: bool) -> Vec<
 
 // ---------- Time formatting ----------
 
+/// English names, for the RFC 5322 dates of the demo mail (the UI's dates come from `i18n`).
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
 
-/// `HH:mm` for a time on the same local day as `now`, else `Mon D`. `offset` is the local UTC offset in seconds.
+/// `HH:mm` for a time on the same local day as `now`, else `Mon D` (`12月3日` in Japanese).
+/// `offset` is the local UTC offset in seconds.
 pub fn fmt_list_time(ts: i64, now: i64, offset: i64) -> String {
+    fmt_list_time_in(i18n::lang(), ts, now, offset)
+}
+
+fn fmt_list_time_in(l: Lang, ts: i64, now: i64, offset: i64) -> String {
     let d = mail_parser::DateTime::from_timestamp(ts + offset);
     if (ts + offset).div_euclid(86_400) == (now + offset).div_euclid(86_400) {
         format!("{:02}:{:02}", d.hour, d.minute)
     } else {
-        format!("{} {}", MONTHS[(d.month as usize).clamp(1, 12) - 1], d.day)
+        i18n::month_day(l, d.month, d.day)
     }
 }
 
-/// `Thu, Dec 3, 2026 14:05` in local time.
+/// `Thu, Dec 3, 2026 14:05` (`2026年12月3日(木) 14:05` in Japanese) in local time.
 pub fn fmt_full_time(ts: i64, offset: i64) -> String {
+    fmt_full_time_in(i18n::lang(), ts, offset)
+}
+
+fn fmt_full_time_in(l: Lang, ts: i64, offset: i64) -> String {
     let local = ts + offset;
     let d = mail_parser::DateTime::from_timestamp(local);
-    let wd = WEEKDAYS[local.div_euclid(86_400).rem_euclid(7) as usize];
-    format!("{wd}, {} {}, {} {:02}:{:02}", MONTHS[(d.month as usize).clamp(1, 12) - 1], d.day, d.year, d.hour, d.minute)
+    i18n::full_date(l, d.year, d.month, d.day, local.div_euclid(86_400).rem_euclid(7) as usize, d.hour, d.minute)
 }
 
 /// `HH:mm` in local time.
@@ -479,6 +501,8 @@ pub struct State {
     remove: Option<RemoveConfirm>,
     /// The last removal's outcome, shown in the sidebar.
     removed_note: Option<String>,
+    /// The language the view last drew in; a change is passed on to Rune and saved for `--mcp`.
+    lang_seen: std::cell::Cell<Option<Lang>>,
 }
 
 /// Whether this run asks for a `--scene` (rune applies scenes to windowed runs too).
@@ -494,6 +518,11 @@ fn init() -> State {
     let import = !scene && !rune::is_headless();
     let mut s = State::new(loc, import.then(config_path).as_deref());
     s.scene = scene;
+    // A fixed language is known before the window opens, so the menu bar is built in it; System
+    // waits for the view, which asks the system.
+    if !rune::is_headless() && s.prefs.language != LangPref::System {
+        i18n::apply(s.prefs.language.resolve(None));
+    }
     s
 }
 
@@ -544,31 +573,32 @@ impl State {
             edit_sink: TextEdit::new(""),
             remove: None,
             removed_note: None,
+            lang_seen: std::cell::Cell::new(None),
         };
         match db::open(&s.loc) {
             Ok(conn) => {
                 if let Some(json) = json
                     && let Err(e) = db::import_accounts_json(&conn, json)
                 {
-                    s.notice = Some(format!("Could not import accounts.json: {e}"));
+                    s.notice = Some(trf!("Could not import accounts.json: {error}", error = e));
                 }
                 s.utc_offset = db::utc_offset(&conn).unwrap_or(0);
                 match Prefs::load(&conn) {
                     Ok(p) => s.prefs = p,
-                    Err(e) => s.notice = Some(format!("Could not read settings: {e}")),
+                    Err(e) => s.notice = Some(trf!("Could not read settings: {error}", error = e)),
                 }
                 s.db = Some(conn);
                 s.reload_accounts();
                 s.selected = (!s.accounts.is_empty()).then_some(0);
                 s.reload_rows();
             }
-            Err(e) => s.notice = Some(format!("Could not open the mail database ({}): {e}", s.loc)),
+            Err(e) => s.notice = Some(trf!("Could not open the mail database ({location}): {error}", location = s.loc, error = e)),
         }
         s
     }
 
     fn report<T>(&mut self, r: db::Result<T>) -> Option<T> {
-        r.map_err(|e| self.notice = Some(format!("Database error: {e}"))).ok()
+        r.map_err(|e| self.notice = Some(trf!("Database error: {error}", error = e))).ok()
     }
 
     /// The drawer is open and drawn (only the narrow layout draws it).
@@ -694,8 +724,27 @@ impl State {
         self.reload_rows();
     }
 
+    /// Settings › Language: saves the choice; the next view draws in it.
+    fn set_language(&mut self, pref: LangPref) {
+        self.prefs.language = pref;
+        self.save_prefs();
+    }
+
+    /// The view now draws in `lang`: tells Rune (glyph forms, its menus) and saves it for
+    /// `--mcp`, which has no system to ask when the setting is System.
+    fn language_changed(&self, lang: Lang) {
+        i18n::apply(lang);
+        if let Some(conn) = &self.db {
+            let _ = db::set_setting(conn, i18n::RESOLVED_KEY, lang.id());
+        }
+        if let Some(h) = self.handle.as_ref().filter(|_| !rune::is_headless()) {
+            // The macOS menu bar takes Rune's labels in the new language when it is set again.
+            let _ = h.set_menu(Vec::<rune::MenuItem<State>>::new());
+        }
+    }
+
     fn clear_filters(&mut self) {
-        self.prefs = Prefs { sort: self.prefs.sort, group_bounces: self.prefs.group_bounces, accent: self.prefs.accent.clone(), ..Prefs::default() };
+        self.prefs = Prefs { sort: self.prefs.sort, group_bounces: self.prefs.group_bounces, accent: self.prefs.accent.clone(), language: self.prefs.language, ..Prefs::default() };
         self.save_prefs();
         self.set_search("");
     }
@@ -871,7 +920,7 @@ impl State {
             let id = acct.id;
             let conn = match db::open(&loc) {
                 Ok(c) => c,
-                Err(e) => return h.update(move |s, _| s.fetch_done(id, Err(format!("Could not open the mail database: {e}")))),
+                Err(e) => return h.update(move |s, _| s.fetch_done(id, Err(trf!("Could not open the mail database: {error}", error = e)))),
             };
             // A failed import of existing files is reported, but the fetch still runs.
             let mut store_error = None;
@@ -881,7 +930,7 @@ impl State {
                     db::refresh_stats(&conn, id).ok();
                     h.update(move |s, _| s.fetched_some(id));
                 }
-                Err(e) => store_error = Some(format!("Could not import existing .eml files: {e}")),
+                Err(e) => store_error = Some(trf!("Could not import existing .eml files: {error}", error = e)),
             }
             let mut total = None;
             // New rows are shown in batches, not one refresh per message.
@@ -908,7 +957,7 @@ impl State {
                             }
                         }
                         Err(e) => {
-                            store_error.get_or_insert(format!("Could not store a message: {e}"));
+                            store_error.get_or_insert(trf!("Could not store a message: {error}", error = e));
                         }
                     },
                 })
@@ -916,13 +965,13 @@ impl State {
             let res = res.and_then(|()| store_error.map_or(Ok(()), Err));
             let saved = db::set_sync_result(&conn, id, total, res.is_ok().then_some(unix_now()), res.as_ref().err().map(String::as_str))
                 .and_then(|()| db::refresh_stats(&conn, id));
-            let res = res.and_then(|()| saved.map_err(|e| format!("Database error: {e}")));
+            let res = res.and_then(|()| saved.map_err(|e| trf!("Database error: {error}", error = e)));
             h.update(move |s, _| s.fetch_done(id, res));
         });
         if let Err(e) = spawned {
             let a = &mut self.accounts[i];
             a.fetching = false;
-            a.error = Some(format!("Could not start fetch: {e}"));
+            a.error = Some(trf!("Could not start fetch: {error}", error = e));
         }
     }
 
@@ -1031,12 +1080,18 @@ impl State {
         let (name, email, host, password) = (get(&f.name), get(&f.email), get(&f.host), f.password.text.to_string());
         // The username defaults to the email; Google always uses the email.
         let username = Some(get(&f.username)).filter(|u| !u.is_empty() && provider != Provider::Google).unwrap_or_else(|| email.clone());
-        let missing = [("display name", &name), ("email", &email), ("host", &host), ("username", &username), ("password", &password)]
-            .into_iter()
-            .find(|(_, v)| v.is_empty())
-            .map(|(k, _)| k);
+        let missing = [
+            ("Please fill in the display name.", &name),
+            ("Please fill in the email.", &email),
+            ("Please fill in the host.", &host),
+            ("Please fill in the username.", &username),
+            ("Please fill in the password.", &password),
+        ]
+        .into_iter()
+        .find(|(_, v)| v.is_empty())
+        .map(|(k, _)| k);
         if let Some(k) = missing {
-            f.error = Some(format!("Please fill in the {k}."));
+            f.error = Some(tr(k).into());
             return;
         }
         if let Err(e) = crate::check_credentials(&username, &password) {
@@ -1044,7 +1099,7 @@ impl State {
             return;
         }
         let Ok(port) = get(&f.port).parse::<u16>() else {
-            f.error = Some("Port must be a number.".into());
+            f.error = Some(tr("Port must be a number.").into());
             return;
         };
         let smtp = if provider == Provider::Google {
@@ -1061,7 +1116,7 @@ impl State {
         };
         let smtp_security = if provider == Provider::Google { Security::Tls } else { f.smtp_security };
         let Some(folder) = f.folder.clone() else {
-            f.error = Some("Please choose a download folder.".into());
+            f.error = Some(tr("Please choose a download folder.").into());
             return;
         };
         if let Some((e, _)) = self.conflict(0, &email, protocol, &folder) {
@@ -1083,14 +1138,14 @@ impl State {
                 return self.finish_add(cfg, password, res);
             }
         };
-        self.form.error = Some("Saving password…".into());
+        self.form.error = Some(tr("Saving password…").into());
         self.form.saving = true;
         let spawned = rune::task::spawn("save-password", move || {
             let res = save_password(&cfg, &password);
             h.update(move |s, _| s.finish_add(cfg, password, res));
         });
         if let Err(e) = spawned {
-            self.form.error = Some(format!("Could not save password: {e}"));
+            self.form.error = Some(trf!("Could not save password: {error}", error = e));
             self.form.saving = false;
         }
     }
@@ -1104,13 +1159,13 @@ impl State {
         self.form = Form::default();
         // The dialog is closed now, so a save error shows at the top of the sidebar.
         let Some(conn) = &self.db else {
-            self.notice = Some("Could not save the account: the mail database is not open.".into());
+            self.notice = Some(tr("Could not save the account: the mail database is not open.").into());
             return;
         };
         let id = match db::insert_account(conn, &cfg) {
             Ok(id) => id,
             Err(e) => {
-                self.notice = Some(format!("Could not save the account: {e}"));
+                self.notice = Some(trf!("Could not save the account: {error}", error = e));
                 return;
             }
         };
@@ -1172,7 +1227,7 @@ impl State {
 
     /// The agent prompt for Settings › MCP, with this binary's path in its connect steps.
     fn mcp_prompt(&self) -> String {
-        crate::mcp::agent_prompt(&Self::mcp_exe())
+        crate::mcp::agent_prompt(&Self::mcp_exe(), i18n::lang())
     }
 
     fn copy_mcp_config(&mut self, tx: &mut Tx) {
@@ -1189,22 +1244,22 @@ impl State {
     fn conflict(&self, exclude: i64, email: &str, protocol: Protocol, folder: &std::path::Path) -> Option<(String, &'static str)> {
         let others = || self.accounts.iter().map(|a| &a.cfg).filter(|a| a.id != exclude);
         if others().any(|a| a.protocol == protocol && a.email.eq_ignore_ascii_case(email)) {
-            return Some((format!("{email} already has an account using {}.", protocol.name()), "acct-email"));
+            return Some((trf!("{email} already has an account using {protocol}.", email = email, protocol = protocol.name()), "acct-email"));
         }
         others()
             .find(|a| a.folder == folder)
-            .map(|other| (format!("That folder is already used by {}. Choose another folder.", other.name), "acct-folder"))
+            .map(|other| (trf!("That folder is already used by {name}. Choose another folder.", name = other.name), "acct-folder"))
     }
 
     /// Why account `id` cannot be removed right now: something is running for it.
     fn remove_blocked(&self, id: i64) -> Option<&'static str> {
         let a = self.accounts.iter().find(|a| a.cfg.id == id)?;
         if a.fetching || a.refetch.is_some() {
-            Some("Wait for the current fetch to finish.")
+            Some(tr("Wait for the current fetch to finish."))
         } else if self.compose.sending {
-            Some("Wait for the message to finish sending.")
+            Some(tr("Wait for the message to finish sending."))
         } else if self.edit.as_ref().is_some_and(|e| e.saving) || self.form.saving {
-            Some("Wait for the save to finish.")
+            Some(tr("Wait for the save to finish."))
         } else {
             None
         }
@@ -1252,8 +1307,8 @@ impl State {
         let offline = self.scene || rune::is_headless();
         let loc = self.loc.clone();
         let work = move || -> Result<(usize, Vec<String>), String> {
-            let conn = db::open(&loc).map_err(|e| format!("Could not open the mail database: {e}"))?;
-            let paths = db::delete_account(&conn, id).map_err(|e| format!("Could not remove the account: {e}"))?;
+            let conn = db::open(&loc).map_err(|e| trf!("Could not open the mail database: {error}", error = e))?;
+            let paths = db::delete_account(&conn, id).map_err(|e| trf!("Could not remove the account: {error}", error = e))?;
             let mut problems = Vec::new();
             if !offline && let Err(e) = crate::delete_password(&acct) {
                 problems.push(e);
@@ -1282,7 +1337,7 @@ impl State {
             && let Some(r) = &mut self.remove
         {
             r.removing = false;
-            r.error = Some(format!("Could not start: {e}"));
+            r.error = Some(trf!("Could not start: {error}", error = e));
         }
     }
 
@@ -1317,12 +1372,12 @@ impl State {
         self.search_due = None;
         self.applied_search.clear();
         self.reload_accounts();
-        let mut note = format!("Removed {label}.");
+        let mut note = trf!("Removed {account}.", account = label);
         if files {
-            note += &format!(" Deleted {deleted} file{}.", if deleted == 1 { "" } else { "s" });
+            note += &trf!(pl(deleted, " Deleted {n} file.", " Deleted {n} files."), n = deleted);
         }
         if !problems.is_empty() {
-            note += &format!(" {} problem{}: {}", problems.len(), if problems.len() == 1 { "" } else { "s" }, problems.join("; "));
+            note += &trf!(pl(problems.len(), " {n} problem: {list}", " {n} problems: {list}"), n = problems.len(), list = problems.join("; "));
         }
         self.removed_note = Some(note);
         if self.accounts.is_empty() {
@@ -1388,10 +1443,10 @@ impl State {
             let get = |t: &TextEdit| t.text.trim().to_string();
             let (name, email) = (get(&e.name), get(&e.email));
             if name.is_empty() {
-                return Err(("Please fill in the display name.".into(), "acct-name"));
+                return Err((tr("Please fill in the display name.").into(), "acct-name"));
             }
             if email.is_empty() {
-                return Err(("Please fill in the email.".into(), "acct-email"));
+                return Err((tr("Please fill in the email.").into(), "acct-email"));
             }
             crate::check_address(&email).map_err(|m| (m, "acct-email"))?;
             let username = if e.google { email.clone() } else { Some(get(&e.username)).filter(|u| !u.is_empty()).unwrap_or_else(|| email.clone()) };
@@ -1402,11 +1457,11 @@ impl State {
             } else {
                 let host = get(&e.host);
                 if host.is_empty() {
-                    return Err(("Please fill in the host.".into(), "acct-host"));
+                    return Err((tr("Please fill in the host.").into(), "acct-host"));
                 }
                 match get(&e.port).parse::<u16>() {
                     Ok(p) if p > 0 => (host, p),
-                    _ => return Err(("Port must be a number from 1 to 65535.".into(), "acct-port")),
+                    _ => return Err((tr("Port must be a number from 1 to 65535.").into(), "acct-port")),
                 }
             };
             let (smtp_host, smtp_port, smtp_security) = if e.google {
@@ -1436,8 +1491,8 @@ impl State {
         };
         let password = Some(e.password.text.to_string()).filter(|p| !p.is_empty());
         // The row first: if that fails nothing has changed, not even the Keychain.
-        let saved = self.db.as_ref().ok_or_else(|| "The mail database is not open.".to_string()).and_then(|conn| {
-            db::update_account(conn, &cfg).map_err(|e| format!("Could not save the account: {e}"))
+        let saved = self.db.as_ref().ok_or_else(|| tr("The mail database is not open.").to_string()).and_then(|conn| {
+            db::update_account(conn, &cfg).map_err(|e| trf!("Could not save the account: {error}", error = e))
         });
         if let Err(msg) = saved {
             if let Some(e) = &mut self.edit {
@@ -1461,7 +1516,7 @@ impl State {
         };
         if let Some(e) = &mut self.edit {
             e.saving = true;
-            e.error = Some("Saving password…".into());
+            e.error = Some(tr("Saving password…").into());
         }
         let id = cfg.id;
         let spawned = rune::task::spawn("save-password", move || {
@@ -1472,7 +1527,7 @@ impl State {
             && let Some(e) = &mut self.edit
         {
             e.saving = false;
-            e.error = Some(format!("Settings saved, but the new password was not: {err}"));
+            e.error = Some(trf!("Settings saved, but the new password was not: {error}", error = err));
         }
     }
 
@@ -1483,7 +1538,7 @@ impl State {
         if let Err(msg) = res {
             if let Some(e) = &mut self.edit {
                 e.saving = false;
-                e.error = Some(format!("Settings saved, but the new password was not: {msg}"));
+                e.error = Some(trf!("Settings saved, but the new password was not: {error}", error = msg));
             }
             return;
         }
@@ -1515,14 +1570,14 @@ impl State {
             return;
         }
         let Some(acct) = self.account().map(|a| a.cfg.clone()) else {
-            self.compose.error = Some("Add an account first.".into());
+            self.compose.error = Some(tr("Add an account first.").into());
             return;
         };
         let c = &self.compose;
         let built = (|| {
             let to = crate::parse_addresses(&c.to.text)?;
             if to.is_empty() {
-                return Err("Add at least one recipient in To.".to_string());
+                return Err(tr("Add at least one recipient in To.").to_string());
             }
             let cc = crate::parse_addresses(&c.cc.text)?;
             let (_, raw) = crate::build_message(&acct.name, &acct.email, &to, &cc, c.subject.text.trim(), &c.body.text, unix_now())?;
@@ -1549,7 +1604,7 @@ impl State {
             if !offline {
                 load_password(&acct).and_then(|pw| crate::send_mail(&acct, &pw, &rcpts, &raw))?;
             }
-            let stored = db::open(&loc).map_err(|e| format!("Could not open the mail database: {e}")).and_then(|conn| save_sent_copy(&conn, &acct, &raw));
+            let stored = db::open(&loc).map_err(|e| trf!("Could not open the mail database: {error}", error = e)).and_then(|conn| save_sent_copy(&conn, &acct, &raw));
             Ok(stored.err())
         };
         let Some(h) = self.handle.clone().filter(|_| !rune::is_headless()) else {
@@ -1557,7 +1612,7 @@ impl State {
                 let res = work();
                 self.finish_send(id, res);
             } else {
-                self.compose.error = Some("Not ready to send yet. Try again in a moment.".into());
+                self.compose.error = Some(tr("Not ready to send yet. Try again in a moment.").into());
             }
             return;
         };
@@ -1569,7 +1624,7 @@ impl State {
         });
         if let Err(e) = spawned {
             self.compose.sending = false;
-            self.compose.error = Some(format!("Could not start sending: {e}"));
+            self.compose.error = Some(trf!("Could not start sending: {error}", error = e));
         }
     }
 
@@ -1581,7 +1636,9 @@ impl State {
                 self.compose = Compose::default();
                 self.sent_note = Some(None);
                 if let Some(w) = warning {
-                    self.notice = Some(format!("Sent, but {}", w.to_lowercase()));
+                    // English reads "Sent, but could not …"; Japanese keeps the warning as it is.
+                    let w = if i18n::lang() == Lang::En { w.to_lowercase() } else { w };
+                    self.notice = Some(trf!("Sent, but {warning}", warning = w));
                 }
                 self.fetched_some(id);
             }
@@ -1607,12 +1664,12 @@ impl State {
             });
         });
         if let Err(e) = spawned {
-            self.storage = Some(Err(format!("Could not start: {e}")));
+            self.storage = Some(Err(trf!("Could not start: {error}", error = e)));
         }
     }
 
     fn sort_menu(&mut self, tx: &mut Tx) {
-        let menu = PopupMenu::picker(SORTS.iter().map(|(_, id, l)| (*id, *l)), id_of(&SORTS, self.prefs.sort));
+        let menu = PopupMenu::picker(SORTS.iter().map(|(_, id, l)| (*id, tr(l))), id_of(&SORTS, self.prefs.sort));
         tx.popup_menu(menu, "btn-sort", |s: &mut State, picked, _| {
             if let Some(sort) = picked.and_then(|p| from_id(&SORTS, p)) {
                 s.set_prefs(|p| p.sort = sort);
@@ -1953,6 +2010,55 @@ fn scene_account_edit(s: &mut State) {
     s.start_edit();
 }
 
+/// Two accounts with Settings › Language open.
+fn scene_settings_language(s: &mut State) {
+    scene_two_accounts(s);
+    s.open_prefs();
+    s.section = Section::Language;
+}
+
+/// Switches a scene to Japanese (after [`scene_empty`], which resets the preferences).
+fn ja(s: &mut State) {
+    s.set_language(LangPref::Ja);
+}
+
+fn scene_ja_redesign(s: &mut State) {
+    scene_redesign(s);
+    ja(s);
+}
+fn scene_ja_settings_language(s: &mut State) {
+    scene_settings_language(s);
+    ja(s);
+}
+fn scene_ja_settings_mcp(s: &mut State) {
+    scene_settings_mcp(s);
+    ja(s);
+}
+fn scene_ja_account_settings(s: &mut State) {
+    scene_account_settings(s);
+    ja(s);
+}
+fn scene_ja_account_edit(s: &mut State) {
+    scene_account_edit(s);
+    ja(s);
+}
+fn scene_ja_add_dialog_tiles(s: &mut State) {
+    scene_add_dialog_tiles(s);
+    ja(s);
+}
+fn scene_ja_add_dialog_pop(s: &mut State) {
+    scene_add_dialog_pop(s);
+    ja(s);
+}
+fn scene_ja_remove_account(s: &mut State) {
+    scene_remove_account(s);
+    ja(s);
+}
+fn scene_ja_compose(s: &mut State) {
+    scene_compose(s);
+    ja(s);
+}
+
 type Scene = (&'static str, fn(&mut State));
 
 /// Every scene starts with [`scene_empty`], which moves onto an in-memory database.
@@ -1967,6 +2073,16 @@ const SCENES: &[Scene] = &[
     ("account-edit", scene_account_edit),
     ("remove-account", scene_remove_account),
     ("settings-mcp", scene_settings_mcp),
+    ("settings-language", scene_settings_language),
+    ("ja-redesign", scene_ja_redesign),
+    ("ja-settings-language", scene_ja_settings_language),
+    ("ja-settings-mcp", scene_ja_settings_mcp),
+    ("ja-account-settings", scene_ja_account_settings),
+    ("ja-account-edit", scene_ja_account_edit),
+    ("ja-add-dialog-tiles", scene_ja_add_dialog_tiles),
+    ("ja-add-dialog-pop", scene_ja_add_dialog_pop),
+    ("ja-remove-account", scene_ja_remove_account),
+    ("ja-compose", scene_ja_compose),
 ];
 
 /// Height of the app-drawn titlebar band, in points.
@@ -1984,6 +2100,7 @@ pub fn app() -> App<State> {
     // The app draws a 32 pt titlebar band (see `Pal::band`): the traffic lights sit centred in
     // it on macOS instead of over the account card, and the band drags the window.
     let app = App::new(spec).on_key_capture(on_key_capture).titlebar(rune::Titlebar::new(TITLEBAR));
+    i18n::install_rune_labels();
     let h = app.handle();
     app.on_ready(move |_| {
         let h2 = h.clone();
@@ -1992,6 +2109,10 @@ pub fn app() -> App<State> {
                 return;
             }
             s.handle = Some(h2);
+            // Rune's menus in the language the first view chose.
+            if let Some(lang) = s.lang_seen.get() {
+                s.language_changed(lang);
+            }
             // Each fetch first imports any .eml files that have no row yet.
             if !rune::is_headless() && !s.scene {
                 (0..s.accounts.len()).for_each(|i| s.start_fetch(i, None));
@@ -2066,6 +2187,38 @@ mod tests {
         assert_eq!(fmt_list_time(now - 37_800, now, 9 * 3600), "08:30");
         assert_eq!(fmt_full_time(now, 0), "Thu, Dec 3, 2026 10:00");
         assert_eq!(fmt_clock(now + 600, 9 * 3600), "19:10");
+        // Japanese: today stays a clock; other days and the reader's date are Japanese.
+        assert_eq!(fmt_list_time_in(Lang::Ja, now - 3600, now, 0), "09:00");
+        assert_eq!(fmt_list_time_in(Lang::Ja, now - 10 * 3600 - 1, now, 0), "12月2日");
+        assert_eq!(fmt_full_time_in(Lang::Ja, now + 4 * 3600 + 300, 0), "2026年12月3日(木) 14:05");
+        assert_eq!(fmt_full_time_in(Lang::Ja, now + 86_400, 9 * 3600), "2026年12月4日(金) 19:00");
+    }
+
+    #[test]
+    fn every_menu_label_has_japanese() {
+        let labels = VIEWS.iter().map(|x| x.2).chain(DATES.iter().map(|x| x.2)).chain(SORTS.iter().map(|x| x.2)).chain(SECTIONS.iter().map(|x| x.2));
+        for l in labels.filter(|l| *l != "MCP") {
+            assert_ne!(i18n::tr_in(Lang::Ja, l), l, "no Japanese for {l:?}");
+        }
+        for status in ["Up to date", "Checking server…", "Syncing…", "Error"] {
+            assert_ne!(i18n::tr_in(Lang::Ja, status), status);
+        }
+    }
+
+    #[test]
+    fn clearing_filters_and_scenes_keep_the_language_choice() {
+        let mut s = State::new(db::memory_location(), None);
+        s.set_language(LangPref::Ja);
+        s.set_prefs(|p| p.unread = true);
+        s.clear_filters();
+        assert!(!s.prefs.unread);
+        assert_eq!(s.prefs.language, LangPref::Ja);
+        assert_eq!(Prefs::load(s.db.as_ref().unwrap()).unwrap().language, LangPref::Ja);
+        // A ja scene sets Japanese after scene_empty resets the preferences; English ones stay System.
+        scene_ja_settings_language(&mut s);
+        assert_eq!((s.prefs.language, s.section, s.prefs_open), (LangPref::Ja, Section::Language, true));
+        scene_settings_language(&mut s);
+        assert_eq!(s.prefs.language, LangPref::System);
     }
 
     #[test]
@@ -2120,9 +2273,16 @@ mod tests {
             sort: Sort::SenderAz,
             group_bounces: false,
             accent: "#FF8800".into(),
+            language: LangPref::Ja,
         };
         p.save(&conn).unwrap();
         assert_eq!(Prefs::load(&conn).unwrap(), p);
+        for l in LangPref::ALL {
+            Prefs { language: l, ..p.clone() }.save(&conn).unwrap();
+            assert_eq!(Prefs::load(&conn).unwrap().language, l);
+        }
+        db::set_setting(&conn, i18n::LANGUAGE_KEY, "fr").unwrap();
+        assert_eq!(Prefs::load(&conn).unwrap().language, LangPref::System, "an unknown language follows the system");
         // Unknown or invalid values fall back to the defaults.
         db::set_setting(&conn, "view", "nope").unwrap();
         db::set_setting(&conn, "accent", "blue").unwrap();
