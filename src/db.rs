@@ -243,6 +243,31 @@ pub fn update_account(conn: &Connection, a: &Account) -> Result<()> {
     Ok(())
 }
 
+/// The files of every message row of `account`, hidden and deleted ones included.
+pub fn message_paths(conn: &Connection, account: i64) -> Result<Vec<PathBuf>> {
+    let mut st = conn.prepare("SELECT path FROM messages WHERE account_id = ?1 ORDER BY id")?;
+    st.query_map([account], |r| Ok(PathBuf::from(r.get::<_, String>(0)?)))?.collect()
+}
+
+/// Deletes an account, and (by the foreign keys' cascade) its stats and message rows. Returns
+/// the message files its rows listed, read in the same transaction, for the caller to delete if
+/// asked. Also marks accounts.json as imported, so a removed account never comes back from it.
+/// Errs when foreign keys are off on `conn` (the rows would be left behind).
+pub fn delete_account(conn: &Connection, account: i64) -> Result<Vec<PathBuf>> {
+    let fk: bool = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+    if !fk {
+        return Err(rusqlite::Error::InvalidParameterName("foreign_keys is off: refusing to delete an account".into()));
+    }
+    let tx = conn.unchecked_transaction()?;
+    let paths = message_paths(&tx, account)?;
+    if tx.execute("DELETE FROM accounts WHERE id = ?1", [account])? == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    set_setting(&tx, "accounts_json_imported", "1")?;
+    tx.commit()?;
+    Ok(paths)
+}
+
 /// An account as `accounts.json` stored it.
 #[derive(Deserialize)]
 struct JsonAccount {

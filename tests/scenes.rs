@@ -50,9 +50,13 @@ fn inside(inner: [f64; 4], outer: [f64; 4]) -> bool {
 /// `keys` must be drawn inside the dialog and pressable: in the header, the footer, or the
 /// part of the scrolling body in view.
 fn check(scene: &str, w: u32, h: u32, keys: &[&str]) {
+    check_in(scene, "account-settings-dialog", w, h, keys);
+}
+
+fn check_in(scene: &str, dialog: &str, w: u32, h: u32, keys: &[&str]) {
     let (tree, stderr) = render(scene, w, h);
     assert!(!stderr.contains("0 pt tall"), "{scene} at {w}x{h}: a scroll viewport collapsed:\n{stderr}");
-    let d = rect(find(&tree, "account-settings-dialog").unwrap_or_else(|| panic!("{scene}: no dialog")));
+    let d = rect(find(&tree, dialog).unwrap_or_else(|| panic!("{scene}: no {dialog}")));
     assert!(d[3] > 200.0, "{scene} at {w}x{h}: the dialog is only {} pt tall", d[3]);
     assert!(inside(d, [0.0, 0.0, w as f64, h as f64]), "{scene} at {w}x{h}: dialog {d:?} is outside the window");
     for key in keys {
@@ -67,7 +71,12 @@ fn check(scene: &str, w: u32, h: u32, keys: &[&str]) {
 #[test]
 fn account_settings_dialog_fits_its_content_and_the_window() {
     // The default window: everything named is in view.
-    check("account-settings", 1280, 800, &["btn-account-edit", "btn-settings-close"]);
+    check("account-settings", 1280, 800, &["btn-account-edit", "btn-settings-close", "btn-account-remove"]);
+    check_in("remove-account", "remove-dialog", 1280, 800, &["remove-delete-files", "btn-remove-cancel", "btn-remove-confirm"]);
+    let (tree, _) = render("remove-account", 1280, 800);
+    let states = |key: &str| find(&tree, key).and_then(|n| n["states"].as_array()).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>()).unwrap_or_default();
+    assert!(states("btn-remove-cancel").iter().any(|s| s == "focused"), "Cancel has the initial focus");
+    assert!(states("remove-delete-files").iter().any(|s| s == "unchecked"), "deleting files is off by default");
     check("account-edit", 1280, 800, &["acct-name", "acct-port", "acct-smtp-port", "btn-account-save", "btn-account-cancel", "btn-settings-close"]);
     // Shorter windows: the body scrolls, the dialog still fits, and header and footer stay in view.
     for (w, h) in [(1280, 600), (900, 480)] {

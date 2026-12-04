@@ -86,6 +86,15 @@ impl Pal {
             .child(text(label.to_string()).font(STRONG).color(if primary { self.on_accent } else { self.text }))
     }
 
+    /// A destructive action: red text on a red-edged button, or red-filled when `primary`.
+    fn danger(&self, key: &str, label: &str, primary: bool) -> El {
+        el().key(key).role("button").label(label).h(32.0).px(12.0).center().radius(7.0)
+            .fill(if primary { self.error } else { self.side })
+            .border(1.0, self.error)
+            .hover(if primary { self.error } else { self.warn_bg })
+            .child(text(label.to_string()).font(STRONG).color(if primary { self.on_accent } else { self.error }))
+    }
+
     /// A toggle chip; `checked` carries the pressed state to accessibility.
     fn chip(&self, key: &str, label: &str, on: bool) -> El {
         el().key(key).role("button").label(label).checked(on).h(32.0).px(10.0).center().radius(16.0)
@@ -163,6 +172,13 @@ fn sidebar(s: &State, p: &Pal) -> El {
     top = top.child(row().w_full().gap(6.0).child(card.grow(1.0).min_w(0.0)).child(add));
     let compose = p.button("btn-compose", "✎  Compose", true).w_full();
     top = top.child(if s.account().is_some() { compose.on_press(|s: &mut State| s.open_compose()) } else { compose.disabled(true) });
+    if let Some(n) = &s.removed_note {
+        top = top.child(row().key("remove-result").role("status").w_full().gap(6.0).px(8.0)
+            .child(p.m(n.clone(), SMALL).grow(1.0).min_w(0.0).wrap())
+            .child(el().key("remove-result-dismiss").role("button").label("Dismiss").size(24.0, 24.0).center().radius(12.0).hover(p.hover)
+                .on_press(|s: &mut State| s.removed_note = None)
+                .child(p.m("✕", SMALL))));
+    }
     if s.sent_note.is_some() {
         top = top.child(text("Sent ✓").key("compose-sent").role("status").font(STRONG).color(hex("#5BD28C")).px(8.0));
     }
@@ -522,7 +538,15 @@ fn settings_dialog(s: &State, p: &Pal, win_h: f32) -> Option<El> {
             .child(p.stat("detail-smtp", "Outgoing", format!("{}:{} ({})", a.cfg.smtp_host, a.cfg.smtp_port, a.cfg.smtp_security.label()), None))
             .child(p.stat("detail-username", "Username", a.cfg.username.clone(), None))
             .child(p.stat("detail-folder", "Folder", a.cfg.folder.display().to_string(), None));
-        return Some(settings_panel(p, body, None, win_h));
+        // Removing waits for anything running for the account.
+        let blocked = s.remove_blocked(a.cfg.id);
+        let remove = p.danger("btn-account-remove", "Remove account…", false);
+        let mut footer = row().key("account-settings-footer").w_full().gap(8.0)
+            .child(if blocked.is_some() { remove.disabled(true) } else { remove.on_press(|s: &mut State| s.open_remove()) });
+        if let Some(why) = blocked {
+            footer = footer.child(p.m(why, SMALL).key("remove-blocked").grow(1.0).wrap());
+        }
+        return Some(settings_panel(p, body, Some(footer), win_h));
     };
     use super::edit_field as f;
     body = body
@@ -712,6 +736,47 @@ fn prefs_dialog(s: &State, p: &Pal) -> El {
             .child(col().grow(1.0).min_w(0.0).h_full().scroll(ScrollSpec { stick_bottom: false }).child(page)))
 }
 
+/// The Remove account confirmation: what will go, an opt-in to delete the files, Cancel
+/// (focused, and pressed by Return) and the red Remove account button.
+fn remove_dialog(s: &State, p: &Pal) -> Option<El> {
+    let r = s.remove.as_ref()?;
+    let a = s.accounts.iter().find(|a| a.cfg.id == r.id)?;
+    let folder = a.cfg.folder.display().to_string();
+    let mut panel = col().key("remove-dialog").role("alertdialog").label("Remove account").w(480.0).padding(20.0).gap(12.0).radius(12.0)
+        .fill(p.side).border(1.0, p.error)
+        // Escape and a click outside cancel (not while removing).
+        .modal(true, |s: &mut State| s.cancel_remove())
+        .child(p.t("Remove account?", HEAD))
+        .child(p.stat("remove-name", "Name", a.cfg.name.clone(), None))
+        .child(p.stat("remove-email", "Email", a.cfg.email.clone(), None))
+        .child(p.stat("remove-protocol", "Protocol", a.cfg.protocol.name().into(), None))
+        .child(p.stat("remove-messages", "Messages", r.messages.to_string(), None))
+        .child(p.m("The account, its messages in this app and its saved password are removed. Mail on the server is not touched.", SMALL).wrap());
+    let files = format!("Also delete the {} downloaded .eml file{} from {folder}", r.files, if r.files == 1 { "" } else { "s" });
+    let mut check = row().key("remove-delete-files").role("checkbox").label(files.clone()).checked(r.delete_files).focusable(true).w_full().gap(10.0).padding(8.0).radius(6.0)
+        .hover(p.hover)
+        .child(el().size(18.0, 18.0).radius(4.0).center().border(1.0, if r.delete_files { p.error } else { p.line }).fill(if r.delete_files { p.error } else { p.bg }).a11y_hidden()
+            .child(text(if r.delete_files { "✓" } else { "" }).font(SMALL).color(p.on_accent)))
+        .child(text(files).font(BODY).color(p.text).grow(1.0).min_w(0.0).wrap());
+    if r.removing {
+        check = check.disabled(true);
+    } else {
+        check = check.on_press(|s: &mut State| s.toggle_remove_files());
+    }
+    panel = panel.child(check);
+    if r.delete_files {
+        panel = panel.child(p.m("Only the files this account downloaded are deleted. The folder and any other files in it stay.", SMALL).wrap());
+    }
+    if let Some(e) = &r.error {
+        panel = panel.child(text(e.clone()).key("remove-error").role("alert").font(BODY).color(p.error).wrap());
+    }
+    let cancel = p.button("btn-remove-cancel", "Cancel", false).focusable(true).autofocus().default_button();
+    let confirm = p.danger("btn-remove-confirm", if r.removing { "Removing…" } else { "Remove account" }, true).focusable(true);
+    Some(panel.child(row().w_full().gap(8.0).child(el().grow(1.0))
+        .child(if r.removing { cancel.disabled(true) } else { cancel.on_press(|s: &mut State| s.cancel_remove()) })
+        .child(if r.removing { confirm.disabled(true) } else { confirm.on_press(|s: &mut State| s.confirm_remove()) })))
+}
+
 /// SSL/TLS or STARTTLS, as a two-way radio group keyed `<key>-tls` and `<key>-starttls`.
 fn security_picker(p: &Pal, key: &str, on: Security, pick: impl Fn(&mut State, Security) + Copy + 'static) -> El {
     let mut group = row().key(key).role("radiogroup").label("Security").w_full().padding(2.0).radius(8.0).fill(p.bg).border(1.0, p.line);
@@ -873,6 +938,8 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         Some(add_dialog(s, &p))
     } else if s.prefs_open {
         Some(prefs_dialog(s, &p))
+    } else if s.remove.is_some() {
+        remove_dialog(s, &p)
     } else if s.show_settings {
         settings_dialog(s, &p, cx.window_size().1)
     } else if s.show_source {
