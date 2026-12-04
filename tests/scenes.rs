@@ -103,4 +103,12 @@ fn settings_mcp_section_is_inside_the_window() {
     let config = rect(find(&tree, "mcp-config").expect("no mcp-config"));
     assert!(config[2] > 0.0 && config[3] > 0.0, "mcp-config has no size: {config:?}");
     assert!(config[1] >= d[1] && config[1] < d[1] + d[3], "mcp-config starts outside the dialog {d:?}: {config:?}");
+    // The AGENT PROMPT section below it: the copy button sits inside the dialog's width and the
+    // prompt block is drawn (it may sit below the fold, where the page scrolls to it).
+    let btn_node = find(&tree, "btn-mcp-copy-prompt").expect("no btn-mcp-copy-prompt");
+    assert!(btn_node["actions"].as_array().is_some_and(|a| a.iter().any(|x| x == "click")), "btn-mcp-copy-prompt cannot be pressed");
+    let btn = rect(btn_node);
+    assert!(btn[2] > 0.0 && btn[3] > 0.0 && btn[0] >= d[0] && btn[0] + btn[2] <= d[0] + d[2], "btn-mcp-copy-prompt {btn:?} is not inside the dialog {d:?}");
+    let prompt = rect(find(&tree, "mcp-prompt").expect("no mcp-prompt"));
+    assert!(prompt[2] > 0.0 && prompt[3] > 0.0 && prompt[1] > config[1], "mcp-prompt {prompt:?} is not drawn below mcp-config {config:?}");
 }
