@@ -857,8 +857,8 @@ fn mcp_page(s: &State, p: &Pal) -> El {
         .child(row().w_full().gap(8.0)
             .child(p.m("Give this to your agent so it knows the tools, the search syntax and the limits.", SMALL).grow(1.0).min_w(0.0).wrap())
             .child(p.button("btn-mcp-copy-prompt", if s.copied("btn-mcp-copy-prompt") { "Copied ✓" } else { "Copy prompt" }, false)
-                .on_press_tx(|_: &mut State, tx| super::copy(tx, crate::mcp::AGENT_PROMPT.into(), "btn-mcp-copy-prompt"))))
-        .child(text(crate::mcp::AGENT_PROMPT).key("mcp-prompt").font(MONO_BODY).color(p.text).selectable(true).wrap().w_full().padding(10.0).radius(6.0).fill(p.bg).border(1.0, p.line))
+                .on_press_tx(|s: &mut State, tx| super::copy(tx, s.mcp_prompt(), "btn-mcp-copy-prompt"))))
+        .child(text(s.mcp_prompt()).key("mcp-prompt").font(MONO_BODY).color(p.text).selectable(true).wrap().w_full().padding(10.0).radius(6.0).fill(p.bg).border(1.0, p.line))
 }
 
 /// The compose modal: To, Cc, Subject and a plain-text body.
