@@ -1,6 +1,80 @@
 //! Fields derived from a message once, at import: verification codes, bounces, preview, search text.
 
+use std::borrow::Cow;
+
 use mail_parser::{Message, MessageParser, MimeHeaders};
+
+// ---------- Undeclared ISO-2022-JP ----------
+//
+// Japanese senders often put raw 7-bit ISO-2022-JP in headers (no RFC 2047 encoded-word) and
+// send bodies with no charset or a wrong one (us-ascii, utf-8). mail-parser then keeps the
+// escape sequences as text. These helpers decode such runs as ISO-2022-JP.
+
+/// True when `b` starts with an ISO-2022-JP escape that switches away from ASCII:
+/// `ESC $ B` / `ESC $ @` (JIS X 0208) or `ESC ( J` (JIS X 0201 Roman).
+fn jis_escape(b: &[u8]) -> bool {
+    matches!(b, [0x1b, b'$', b'B' | b'@', ..] | [0x1b, b'(', b'J', ..])
+}
+
+/// Replaces every ISO-2022-JP run in `b` with its UTF-8 text. A run starts at a [`jis_escape`]
+/// and ends at the end of the line or at the first 8-bit byte (ISO-2022-JP returns to ASCII
+/// before each line break). Returns `None` when there is nothing to decode.
+fn decode_jis_runs(b: &[u8]) -> Option<Vec<u8>> {
+    if !b.windows(3).any(jis_escape) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(b.len() * 2);
+    let mut i = 0;
+    while i < b.len() {
+        if !jis_escape(&b[i..]) {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        let end = b[i..].iter().position(|&c| c >= 0x80 || c == b'\r' || c == b'\n').map_or(b.len(), |n| i + n);
+        let (text, _) = encoding_rs::ISO_2022_JP.decode_without_bom_handling(&b[i..end]);
+        out.extend_from_slice(text.as_bytes());
+        i = end;
+    }
+    Some(out)
+}
+
+/// `s` with undecoded ISO-2022-JP runs turned into text; borrowed when there are none.
+pub fn decode_jis(s: &str) -> Cow<'_, str> {
+    // The runs are ASCII, so splicing UTF-8 text in keeps the string valid UTF-8.
+    match decode_jis_runs(s.as_bytes()) {
+        Some(v) => Cow::Owned(String::from_utf8(v).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())),
+        None => Cow::Borrowed(s),
+    }
+}
+
+/// `raw` with raw ISO-2022-JP in its top-level header section decoded to UTF-8 (which
+/// mail-parser reads unencoded header bytes as), so subjects and sender names parse as text.
+/// The body is left alone. Borrowed when there is nothing to decode.
+pub fn fix_raw_headers(raw: &[u8]) -> Cow<'_, [u8]> {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|n| n + 2)
+        .into_iter()
+        .chain(raw.windows(2).position(|w| w == b"\n\n").map(|n| n + 1))
+        .min()
+        .unwrap_or(raw.len());
+    match decode_jis_runs(&raw[..end]) {
+        Some(mut head) => {
+            head.extend_from_slice(&raw[end..]);
+            Cow::Owned(head)
+        }
+        None => Cow::Borrowed(raw),
+    }
+}
+
+/// Parses `raw` after [`fix_raw_headers`]; `f` gets the message and the bytes it was parsed from.
+pub fn with_message<T>(raw: &[u8], f: impl FnOnce(Option<&Message>, &[u8]) -> T) -> T {
+    let raw = fix_raw_headers(raw);
+    let m = MessageParser::default().parse(&raw[..]);
+    f(m.as_ref(), &raw)
+}
 
 /// Words that mark a verification code nearby (matched on lowercased text).
 const CODE_WORDS: &[&str] = &["認証コード", "確認コード", "verification code", "otp", "one-time", "passcode", "code"];
@@ -116,7 +190,7 @@ pub struct Bounce {
 /// A delivery-failure report: sent by mailer-daemon or postmaster, a multipart/report with
 /// report-type=delivery-status, from "Mail Delivery System", or titled "Undelivered Mail Returned to Sender".
 pub fn detect_bounce(raw: &[u8]) -> Option<Bounce> {
-    bounce_of(&MessageParser::default().parse(raw)?, raw)
+    with_message(raw, |m, raw| bounce_of(m?, raw))
 }
 
 fn bounce_of(m: &Message, raw: &[u8]) -> Option<Bounce> {
@@ -181,15 +255,19 @@ pub struct Derived {
 
 /// Parses `raw` once and computes every derived field. `now` stands in for a missing Date.
 pub fn derive(raw: &[u8], now: i64) -> Derived {
-    let Some(m) = MessageParser::default().parse(raw) else {
+    with_message(raw, |m, raw| derive_from(m, raw, now))
+}
+
+fn derive_from(m: Option<&Message>, raw: &[u8], now: i64) -> Derived {
+    let Some(m) = m else {
         return Derived { ts: now, ..Derived::default() };
     };
     let from = m.from().and_then(|a| a.first());
-    let from_name = from.and_then(|a| a.name()).unwrap_or("").to_string();
+    let from_name = decode_jis(from.and_then(|a| a.name()).unwrap_or("")).into_owned();
     let from_addr = from.and_then(|a| a.address()).unwrap_or("").to_string();
     let to_addr = m.to().and_then(|a| a.first()).and_then(|a| a.address()).unwrap_or("").to_string();
-    let subject = m.subject().unwrap_or("").to_string();
-    let body = m.body_text(0).map(|b| b.into_owned()).unwrap_or_default();
+    let subject = decode_jis(m.subject().unwrap_or("")).into_owned();
+    let body = decode_jis(&m.body_text(0).unwrap_or_default()).into_owned();
     let preview: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
     let ts = m.date().map(|d| d.to_timestamp()).unwrap_or(now);
     let code = detect_code(&subject, &body);
@@ -198,7 +276,7 @@ pub fn derive(raw: &[u8], now: i64) -> Derived {
         search_text: format!("{from_name} {from_addr} {subject} {preview}").to_lowercase(),
         code_expires_at: code.as_ref().and_then(|(_, min)| min.map(|n| ts + i64::from(n) * 60)),
         code: code.map(|(c, _)| c),
-        bounce: bounce_of(&m, raw),
+        bounce: bounce_of(m, raw),
         has_attachment: m.attachment_count() > 0,
         from_name,
         from_addr,

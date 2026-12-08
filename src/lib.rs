@@ -68,24 +68,28 @@ pub struct Summary {
 
 /// Sender, subject, date and a plain-text body. HTML-only mail is converted to text.
 pub fn summarize(raw: &[u8]) -> Summary {
-    let Some(m) = mail_parser::MessageParser::default().parse(raw) else {
+    derive::with_message(raw, |m, _| summarize_parsed(m, raw))
+}
+
+fn summarize_parsed(m: Option<&mail_parser::Message>, raw: &[u8]) -> Summary {
+    let Some(m) = m else {
         return Summary { body: String::from_utf8_lossy(raw).into_owned(), ..Summary::default() };
     };
     let from = m
         .from()
         .and_then(|a| a.first())
         .map(|a| match (a.name(), a.address()) {
-            (Some(n), Some(e)) => format!("{n} <{e}>"),
-            (Some(n), None) => n.to_string(),
+            (Some(n), Some(e)) => format!("{} <{e}>", derive::decode_jis(n)),
+            (Some(n), None) => derive::decode_jis(n).into_owned(),
             (None, Some(e)) => e.to_string(),
             (None, None) => String::new(),
         })
         .unwrap_or_default();
     Summary {
         from,
-        subject: m.subject().unwrap_or("").to_string(),
+        subject: derive::decode_jis(m.subject().unwrap_or("")).into_owned(),
         date: m.date().map(fmt_date).unwrap_or_default(),
-        body: m.body_text(0).map(|b| b.into_owned()).unwrap_or_default(),
+        body: derive::decode_jis(&m.body_text(0).unwrap_or_default()).into_owned(),
     }
 }
 
