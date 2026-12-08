@@ -59,6 +59,44 @@ fn crlf(b: Vec<u8>) -> Vec<u8> {
     out
 }
 
+/// Quoted-printable encode (RFC 2045): CRLF line breaks are kept literal, everything
+/// outside printable ASCII (and `=` itself) becomes `=XX`. No soft line-wrapping, which
+/// decoders tolerate fine.
+fn qp(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == b'\r' && data.get(i + 1) == Some(&b'\n') {
+            out.extend_from_slice(b"\r\n");
+            i += 2;
+            continue;
+        }
+        let b = data[i];
+        if b == b'=' || b < 0x20 || b >= 0x7f {
+            out.extend_from_slice(format!("={b:02X}").as_bytes());
+        } else {
+            out.push(b);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Like `message` but with an explicit Content-Transfer-Encoding instead of a hardcoded 7bit,
+/// so bodies can be sent as base64 or quoted-printable.
+fn message_with_cte(from: &[u8], subject: &[u8], content_type: &str, cte: &str, body: &[u8]) -> Vec<u8> {
+    let mut m = Vec::new();
+    m.extend_from_slice(b"From: ");
+    m.extend_from_slice(from);
+    m.extend_from_slice(b"\r\nTo: user@example.jp\r\nSubject: ");
+    m.extend_from_slice(subject);
+    m.extend_from_slice(b"\r\nDate: Tue, 01 Dec 2026 09:00:00 +0900\r\nMessage-ID: <t2@example.jp>\r\nMIME-Version: 1.0\r\n");
+    m.extend_from_slice(format!("Content-Type: {content_type}\r\nContent-Transfer-Encoding: {cte}\r\n").as_bytes());
+    m.extend_from_slice(b"\r\n");
+    m.extend_from_slice(body);
+    m
+}
+
 fn preview(body: &str) -> String {
     body.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -150,4 +188,40 @@ fn utf8_mail_is_unchanged() {
     // An encoded-word in UTF-8 too.
     let raw = message(format!("{} <sender@example.jp>", word(encoding_rs::UTF_8, NAME)).as_bytes(), word(encoding_rs::UTF_8, SUBJECT).as_bytes(), "text/plain; charset=utf-8", &crlf(BODY.as_bytes().to_vec()));
     check(&raw);
+}
+
+#[test]
+fn base64_body_in_iso_2022_jp_decodes() {
+    let from = format!("{} <sender@example.jp>", word(ISO_2022_JP, NAME));
+    let encoded = b64(&crlf(enc(ISO_2022_JP, BODY))).into_bytes();
+    let raw = message_with_cte(from.as_bytes(), word(ISO_2022_JP, SUBJECT).as_bytes(), "text/plain; charset=ISO-2022-JP", "base64", &encoded);
+    check(&raw);
+}
+
+#[test]
+fn quoted_printable_body_in_shift_jis_decodes() {
+    let from = format!("{} <sender@example.jp>", word(SHIFT_JIS, NAME));
+    let encoded = qp(&crlf(enc(SHIFT_JIS, BODY)));
+    let raw = message_with_cte(from.as_bytes(), word(SHIFT_JIS, SUBJECT).as_bytes(), "text/plain; charset=Shift_JIS", "quoted-printable", &encoded);
+    check(&raw);
+}
+
+#[test]
+fn html_only_part_in_shift_jis_decodes() {
+    let lines: Vec<&str> = BODY.lines().collect();
+    let from = format!("{} <sender@example.jp>", word(SHIFT_JIS, NAME));
+    let html = format!("<html><body><p>{}</p><p>{}</p></body></html>\n", lines[0], lines[1]);
+    let raw = message_with_cte(from.as_bytes(), word(SHIFT_JIS, SUBJECT).as_bytes(), "text/html; charset=Shift_JIS", "7bit", &crlf(enc(SHIFT_JIS, &html)));
+    let d = derive(&raw, 0);
+    assert_eq!(d.subject, SUBJECT);
+    assert_eq!(d.from_name, NAME);
+    let s = summarize(&raw);
+    assert_eq!(s.subject, SUBJECT);
+    for line in &lines {
+        assert!(d.preview.contains(line), "preview missing {line:?}: {:?}", d.preview);
+        assert!(s.body.contains(line), "body missing {line:?}: {:?}", s.body);
+    }
+    for t in [&d.subject, &d.from_name, &d.preview, &s.body] {
+        assert!(!t.contains('\x1b'), "escape byte left in {t:?}");
+    }
 }
