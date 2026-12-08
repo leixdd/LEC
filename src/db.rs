@@ -114,7 +114,7 @@ fn now() -> i64 {
 
 // ---------- Opening ----------
 
-/// `$LOCAL_EMAIL_CLIENT_DB`, or `~/Library/Application Support/local-email-client/mail.db`.
+/// `$LOCAL_EMAIL_CLIENT_DB`, or `mail.db` in the app's data folder ([`file_location`]).
 /// Headless runs without the override get a private in-memory database, so they never
 /// touch the real one.
 pub fn default_location() -> Location {
@@ -124,14 +124,15 @@ pub fn default_location() -> Location {
     file_location()
 }
 
-/// `$LOCAL_EMAIL_CLIENT_DB`, or `~/Library/Application Support/local-email-client/mail.db`,
+/// `$LOCAL_EMAIL_CLIENT_DB`, or `mail.db` in the app's data folder
+/// (`~/Library/Application Support/local-email-client` on macOS,
+/// `$XDG_DATA_HOME/local-email-client` or `~/.local/share/local-email-client` on Linux),
 /// headless or not (the `--mcp` server always reads the real database).
 pub fn file_location() -> Location {
     if let Some(p) = std::env::var_os("LOCAL_EMAIL_CLIENT_DB") {
         return p.to_string_lossy().into_owned();
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join("Library/Application Support/local-email-client/mail.db").to_string_lossy().into_owned()
+    crate::app_dir("XDG_DATA_HOME", ".local/share").join("mail.db").to_string_lossy().into_owned()
 }
 
 /// Opens the database at `loc` read-only: no file is created and no schema is migrated.
@@ -424,13 +425,16 @@ pub fn reconcile(conn: &Connection, a: &Account) -> Result<usize> {
         let mut st = conn.prepare("SELECT uid FROM messages WHERE account_id = ?1")?;
         st.query_map([a.id], |r| r.get(0))?.collect::<Result<_>>()?
     };
-    let new: Vec<(PathBuf, String)> = dir
+    let mut new: Vec<(PathBuf, String)> = dir
         .flatten()
         .map(|e| e.path())
         .filter(|p| !known.contains(p.to_string_lossy().as_ref()))
         .filter_map(|p| p.file_name().and_then(|n| n.to_str()).and_then(crate::uid_from_file_name).map(|uid| (p, uid)))
         .filter(|(_, uid)| !known_uids.contains(uid))
         .collect();
+    // By name, so the same copy of a duplicate is kept on every file system (Linux file systems
+    // list a directory in hash order, APFS sorted).
+    new.sort();
     // One transaction per batch: fast for thousands of files, without holding the write lock
     // (and blocking the UI's read/star writes) for the whole import.
     let mut parsed = 0;

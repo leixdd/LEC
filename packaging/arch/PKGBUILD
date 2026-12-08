@@ -1,0 +1,42 @@
+# Builds the app from this checkout's committed HEAD (git+file) and installs it with its
+# .desktop entry, so it shows up in the app launcher: `makepkg -si` in this folder. It lives
+# here, not at the repo root, because makepkg works in ./src and ./pkg next to the PKGBUILD.
+pkgname=local-email-client
+pkgver=0.1.0 # keep in step with Cargo.toml
+pkgrel=1
+pkgdesc="Downloads POP3 and IMAP mail as .eml files and sends plain-text mail"
+arch=('x86_64' 'aarch64')
+url="https://github.com/leixdd/local-email-client"
+license=('unknown')
+# Loaded at run time (dlopen): Wayland, xkbcommon, fontconfig and a Vulkan driver.
+depends=('glibc' 'libgcc' 'wayland' 'libxkbcommon' 'fontconfig' 'vulkan-icd-loader' 'vulkan-driver')
+makedepends=('cargo' 'git')
+optdepends=(
+  'gnome-keyring: saved passwords (or another Secret Service provider: kwallet, keepassxc)'
+  'xdg-desktop-portal: the Download folder picker (with a backend such as xdg-desktop-portal-gtk)'
+  'libx11: X11 sessions'
+  'libxcursor: X11 sessions'
+  'libxi: X11 sessions'
+  'libxkbcommon-x11: X11 sessions'
+)
+# makepkg's LTO turns the bundled C (SQLite, ring) into GCC LTO objects rust-lld can't link.
+options=('!lto')
+source=("$pkgname::git+file://${startdir%/packaging/arch}")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname"
+  CARGO_TARGET_DIR=target cargo build --frozen --release
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 "target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
+  install -Dm644 "$pkgname.desktop" "$pkgdir/usr/share/applications/$pkgname.desktop"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

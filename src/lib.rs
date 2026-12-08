@@ -280,16 +280,34 @@ impl Account {
     }
 }
 
-/// `$LOCAL_EMAIL_CLIENT_CONFIG`, or `~/Library/Application Support/local-email-client/accounts.json`.
+/// `$LOCAL_EMAIL_CLIENT_CONFIG`, or `accounts.json` in the app's config folder
+/// (`~/Library/Application Support/local-email-client` on macOS,
+/// `$XDG_CONFIG_HOME/local-email-client` or `~/.config/local-email-client` on Linux).
 pub fn config_path() -> PathBuf {
     if let Some(p) = std::env::var_os("LOCAL_EMAIL_CLIENT_CONFIG") {
         return p.into();
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join("Library/Application Support/local-email-client/accounts.json")
+    app_dir("XDG_CONFIG_HOME", ".config").join("accounts.json")
 }
 
-/// Stores the password in the system credential store (the macOS Keychain). Blocks.
+/// The app's folder: `~/Library/Application Support/local-email-client` on macOS; elsewhere
+/// `local-email-client` under `$<xdg_var>`, or under `~/<fallback>` when that is unset or not
+/// absolute (the XDG Base Directory rules).
+pub fn app_dir(xdg_var: &str, fallback: &str) -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    if cfg!(target_os = "macos") {
+        return home.join("Library/Application Support/local-email-client");
+    }
+    xdg_dir(&home, std::env::var_os(xdg_var).map(PathBuf::from), fallback)
+}
+
+/// `local-email-client` under `xdg` when it is absolute, else under `home/fallback`.
+pub fn xdg_dir(home: &Path, xdg: Option<PathBuf>, fallback: &str) -> PathBuf {
+    xdg.filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(fallback)).join("local-email-client")
+}
+
+/// Stores the password in the system credential store (the macOS Keychain, the Secret Service
+/// on Linux). Blocks.
 pub fn save_password(acct: &Account, password: &str) -> Result<(), String> {
     rune::credentials::Credentials::system()
         .write(&acct.service, &acct.username, password.as_bytes())
@@ -966,6 +984,16 @@ mod tests {
 
     fn oversized<T>(r: Result<T, String>) -> bool {
         r.is_err_and(|e| e.starts_with(OVERSIZED))
+    }
+
+    #[test]
+    fn xdg_dir_uses_an_absolute_variable_or_the_home_fallback() {
+        let home = Path::new("/home/me");
+        assert_eq!(xdg_dir(home, Some("/x/data".into()), ".local/share"), Path::new("/x/data/local-email-client"));
+        assert_eq!(xdg_dir(home, None, ".local/share"), Path::new("/home/me/.local/share/local-email-client"));
+        // A relative or empty value is ignored, as the XDG Base Directory spec says.
+        assert_eq!(xdg_dir(home, Some("rel".into()), ".config"), Path::new("/home/me/.config/local-email-client"));
+        assert_eq!(xdg_dir(home, Some("".into()), ".config"), Path::new("/home/me/.config/local-email-client"));
     }
 
     #[test]

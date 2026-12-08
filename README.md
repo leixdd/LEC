@@ -1,8 +1,8 @@
 # Local Email Client
 
-A small macOS desktop app that downloads mail from POP3 and IMAP accounts and saves each message as a `.eml` file. It also sends plain-text mail over SMTP (Compose, or `n`) and keeps a Sent folder: a copy of each message it sends, plus the server's Sent mailbox for IMAP accounts. It has no attachments, HTML, reply or forward.
+A small desktop app for macOS and Arch Linux that downloads mail from POP3 and IMAP accounts and saves each message as a `.eml` file. It also sends plain-text mail over SMTP (Compose, or `n`) and keeps a Sent folder: a copy of each message it sends, plus the server's Sent mailbox for IMAP accounts. It has no attachments, HTML, reply or forward.
 
-## Build
+## Build (macOS)
 
 ```sh
 ./build.sh
@@ -11,9 +11,36 @@ open "dist/Local Email Client.app"   # or drag it into /Applications
 
 Passwords are kept in the macOS login Keychain, keyed by account rather than by app. Outgoing mail (SMTP) signs in with the same username and password as incoming mail; the outgoing server, port and security (SSL/TLS on 465 or STARTTLS on 587) are set when adding an account and can be changed in Settings › Accounts. The ad-hoc signature changes with every build, so after a rebuild (or when switching between `cargo run` and the app), macOS may ask once to allow access to a saved password. Choose "Always Allow".
 
+## Build and install (Arch Linux)
+
+The app runs on Wayland and X11 and draws with Vulkan. Build prerequisites and the libraries it loads at run time:
+
+```sh
+sudo pacman -S --needed rustup base-devel git wayland libxkbcommon fontconfig vulkan-icd-loader
+# plus your GPU's Vulkan driver: vulkan-radeon, vulkan-intel, nvidia-utils or vulkan-swrast
+rustup default stable   # rust-toolchain.toml then fetches the pinned toolchain
+```
+
+For saved passwords and the Download folder picker you also need a Secret Service provider (`gnome-keyring`, `kwallet` or `keepassxc`) and the desktop portal (`xdg-desktop-portal` with a backend such as `xdg-desktop-portal-gtk`, `-hyprland`, `-gnome` or `-kde`). X11 sessions also need `libx11 libxcursor libxi libxkbcommon-x11`. Omarchy has all of these already.
+
+To build and try it without installing:
+
+```sh
+./build.sh                       # checks the packages above and lists any missing; installs nothing
+./dist/linux/local-email-client
+```
+
+To install it so it shows up in the app launcher (`/usr/bin/local-email-client` and `/usr/share/applications/local-email-client.desktop`), build the package from the committed code:
+
+```sh
+cd packaging/arch && makepkg -si
+```
+
+On Linux the database is `~/.local/share/local-email-client/mail.db` (`$XDG_DATA_HOME`) and an `accounts.json` to import is read from `~/.config/local-email-client/` (`$XDG_CONFIG_HOME`). `LOCAL_EMAIL_CLIENT_DB` and `LOCAL_EMAIL_CLIENT_CONFIG` override both, as on macOS. Passwords are kept in the Secret Service's default collection (the login keyring), one item per account, with the attributes `xdg:schema dev.rune.Credential` and `service local-email-client:...`; `secret-tool search xdg:schema dev.rune.Credential` lists them. Without a running Secret Service provider, saving an account reports that the password could not be saved. The Download folder button opens the desktop portal's folder chooser; without a portal it shows "Folder dialog failed". On Linux the MCP client config points at the binary you run, for example `/usr/bin/local-email-client`.
+
 ## MCP server (read-only)
 
-LLM agents can read your mail through MCP. `local-email-client --mcp` runs a read-only MCP server over stdio. It opens the database read-only, at `$LOCAL_EMAIL_CLIENT_DB` or `~/Library/Application Support/local-email-client/mail.db`. It has three tools: `list_accounts`, `list_messages` (folder `INBOX` or `SENT`, the app's search syntax, at most 200 results) and `read_message` (headers and text body). Agents cannot send, delete, move, flag or mark mail read.
+LLM agents can read your mail through MCP. `local-email-client --mcp` runs a read-only MCP server over stdio. It opens the database read-only, at `$LOCAL_EMAIL_CLIENT_DB` or the app's `mail.db` (`~/Library/Application Support/local-email-client/` on macOS, `~/.local/share/local-email-client/` on Linux). It has three tools: `list_accounts`, `list_messages` (folder `INBOX` or `SENT`, the app's search syntax, at most 200 results) and `read_message` (headers and text body). Agents cannot send, delete, move, flag or mark mail read.
 
 It is off by default. In Settings › MCP, turn it on and tick the accounts agents may read. Then copy the client config shown there into your MCP client, for example:
 
