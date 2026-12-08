@@ -16,6 +16,11 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 # statvfs for the Settings › Storage disk numbers (already in the lock file via other crates).
 libc = "0.2.191"
 
+# Linux: X11 windows too (without it rune opens Wayland windows only). Added to the features
+# above; `metal-backend` is Apple-only and Linux draws with wgpu's Vulkan backend.
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "187ba3760e7ad9e072d6341fc1116f374998755f", default-features = false, features = ["x11"] }
+
 # Cargo ignores [patch] from git dependencies, so rune's own patches are repeated here, same rev.
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "187ba3760e7ad9e072d6341fc1116f374998755f" }
