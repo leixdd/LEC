@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, ToSql, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, ToSql, Transaction, TransactionBehavior, params};
 use serde::Deserialize;
 
 use crate::{Account, Protocol, Security, derive};
@@ -17,7 +17,7 @@ pub type Result<T> = rusqlite::Result<T>;
 /// Where the database lives: a file path, or a shared in-memory database URI.
 pub type Location = String;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// The version 1 schema. Newer versions are applied on top of it by [`migrate`].
 const SCHEMA: &str = "
@@ -170,12 +170,12 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version >= SCHEMA_VERSION {
         return Ok(());
     }
-    // Every step in one transaction: a failure leaves the database as it was.
-    let tx = conn.unchecked_transaction()?;
-    if version < 1 {
-        tx.execute_batch(SCHEMA)?;
-    }
     if version < 2 {
+        // Every schema step in one transaction: a failure leaves the database as it was.
+        let tx = conn.unchecked_transaction()?;
+        if version < 1 {
+            tx.execute_batch(SCHEMA)?;
+        }
         tx.execute_batch(SCHEMA_V2)?;
         // Existing accounts get the outgoing server guessed from their incoming one.
         let rows: Vec<(i64, String, String)> = {
@@ -186,9 +186,66 @@ fn migrate(conn: &Connection) -> Result<()> {
             let (h, port, sec) = crate::smtp_defaults(&email, &host);
             tx.execute("UPDATE accounts SET smtp_host = ?2, smtp_port = ?3, smtp_security = ?4 WHERE id = ?1", params![id, h, port, sec.as_str()])?;
         }
+        // A new database has no mail to repair, so it goes straight to the latest version.
+        tx.pragma_update(None, "user_version", if version < 1 { SCHEMA_VERSION } else { 2 })?;
+        tx.commit()?;
+        if version < 1 {
+            return Ok(());
+        }
     }
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    tx.commit()
+    // Version 3 rewrites no schema. If the repair fails it is rolled back, the database stays
+    // at version 2 and opens as before, and the repair is tried again on the next open.
+    if let Err(e) = repair_charsets(conn) {
+        eprintln!("local-email-client: charset repair skipped, will retry: {e}");
+    }
+    Ok(())
+}
+
+/// Rows whose stored sender name, subject or preview holds an ESC (undecoded ISO-2022-JP)
+/// or U+FFFD (Shift_JIS/EUC-JP read as lossy UTF-8): what imports before charset decoding
+/// was fixed (#37) left behind.
+const GARBLED: &str = "SELECT id, path, from_name, subject, preview, search_text FROM messages WHERE
+    instr(from_name, char(27)) OR instr(subject, char(27)) OR instr(preview, char(27))
+    OR instr(from_name, char(65533)) OR instr(subject, char(65533)) OR instr(preview, char(65533))";
+
+/// Version 3, once: re-derives the sender name, subject, preview and search text of
+/// [`GARBLED`] rows from their stored .eml files (read only) and updates the rows whose values
+/// change. A row whose file is missing, unreadable or does not parse is left as it is. Nothing
+/// else is written: no files, ids, flags, folders, dates, codes or other rows. Returns how many
+/// rows changed.
+fn repair_charsets(conn: &Connection) -> Result<usize> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    // Another connection may have repaired it while this one waited for the write lock.
+    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version >= 3 {
+        return Ok(0);
+    }
+    type Row = (i64, String, String, String, String, String);
+    let rows: Vec<Row> = {
+        let mut st = tx.prepare(GARBLED)?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<Result<_>>()?
+    };
+    let mut changed = 0;
+    for (id, path, from_name, subject, preview, search_text) in rows {
+        let Ok(raw) = std::fs::read(&path) else { continue };
+        // A message that would crash the parser must not stop the app from starting.
+        let Ok(d) = std::panic::catch_unwind(|| derive::derive(&raw, 0)) else { continue };
+        // A parse failure derives nothing: keep what is stored.
+        if d.from_name.is_empty() && d.subject.is_empty() && d.preview.is_empty() {
+            continue;
+        }
+        if (d.from_name.as_str(), d.subject.as_str(), d.preview.as_str(), d.search_text.as_str()) == (&from_name, &subject, &preview, &search_text) {
+            continue;
+        }
+        tx.execute(
+            "UPDATE messages SET from_name = ?2, subject = ?3, preview = ?4, search_text = ?5 WHERE id = ?1",
+            params![id, d.from_name, d.subject, d.preview, d.search_text],
+        )?;
+        changed += 1;
+    }
+    tx.pragma_update(None, "user_version", 3)?;
+    tx.commit()?;
+    Ok(changed)
 }
 
 // ---------- Accounts ----------
