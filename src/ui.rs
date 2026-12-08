@@ -1962,6 +1962,60 @@ fn scene_redesign(s: &mut State) {
     }
 }
 
+/// Four Japanese mails in legacy charsets, written as real .eml files: raw ISO-2022-JP
+/// headers with no body charset, an ISO-2022-JP encoded-word, Shift_JIS and EUC-JP. The raw
+/// ISO-2022-JP one is opened, so the decoded subject, sender and body can be checked.
+fn scene_legacy_charsets(s: &mut State) {
+    use encoding_rs::{EUC_JP, Encoding, ISO_2022_JP, SHIFT_JIS};
+    scene_empty(s);
+    let folder = std::env::temp_dir().join("lec-legacy-charsets-scene");
+    let _ = std::fs::remove_dir_all(&folder);
+    let now = unix_now();
+    let enc = |e: &'static Encoding, t: &str| e.encode(t).0.into_owned();
+    let word = |e: &'static Encoding, t: &str| {
+        let b = enc(e, t);
+        format!("=?{}?Q?{}?=", e.name(), b.iter().map(|c| format!("={c:02X}")).collect::<String>())
+    };
+    let mail = |id: &str, from: Vec<u8>, subject: Vec<u8>, ct: &str, ts: i64, body: Vec<u8>| {
+        let mut m = b"From: ".to_vec();
+        m.extend(from);
+        m.extend(b"\r\nTo: user@example.jp\r\nSubject: ");
+        m.extend(subject);
+        m.extend(format!("\r\nDate: {}\r\nMessage-ID: <{id}@demo>\r\nMIME-Version: 1.0\r\n{ct}\r\n", rfc822(ts)).into_bytes());
+        for c in body {
+            if c == b'\n' {
+                m.push(b'\r');
+            }
+            m.push(c);
+        }
+        m
+    };
+    let body = "いつもご利用ありがとうございます。\n本日の予定をお送りします。\n\nテスト送信です。\n";
+    let addr = |name: Vec<u8>, a: &str| name.into_iter().chain(format!(" <{a}>").into_bytes()).collect::<Vec<u8>>();
+    let mails: Vec<(&str, Vec<u8>)> = vec![
+        ("jis-raw", mail("jis-raw", addr(enc(ISO_2022_JP, "山田太郎"), "sender@example.jp"), [b"FAX ".to_vec(), enc(ISO_2022_JP, "受信のお知らせ")].concat(), "", now - 600, enc(ISO_2022_JP, body))),
+        ("jis-word", mail("jis-word", addr(word(ISO_2022_JP, "佐藤花子").into_bytes(), "hanako@example.jp"), word(ISO_2022_JP, "会議の議事録").into_bytes(), "Content-Type: text/plain; charset=ISO-2022-JP\r\n", now - 3600, enc(ISO_2022_JP, body))),
+        ("sjis", mail("sjis", addr(word(SHIFT_JIS, "鈴木一郎").into_bytes(), "ichiro@example.jp"), word(SHIFT_JIS, "請求書の送付について").into_bytes(), "Content-Type: text/plain; charset=Shift_JIS\r\nContent-Transfer-Encoding: 8bit\r\n", now - 7200, enc(SHIFT_JIS, body))),
+        ("eucjp", mail("eucjp", addr(word(EUC_JP, "高橋次郎").into_bytes(), "jiro@example.jp"), word(EUC_JP, "システム更新のお知らせ").into_bytes(), "Content-Type: text/plain; charset=EUC-JP\r\nContent-Transfer-Encoding: 8bit\r\n", now - 10_800, enc(EUC_JP, body))),
+    ];
+    let Some(conn) = &s.db else { return };
+    let res = (|| -> db::Result<()> {
+        let id = db::insert_account(conn, &demo_account("Test", "user@example.jp", Protocol::Imap, "imap.example.jp", folder.clone()))?;
+        for (uid, raw) in &mails {
+            let path = crate::save_eml(&folder, uid, raw).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            db::insert_message(conn, id, uid, &path, raw)?;
+        }
+        db::set_sync_result(conn, id, Some(mails.len() as i64), Some(now - 120), None)?;
+        db::refresh_stats(conn, id)
+    })();
+    s.report(res);
+    s.reload_accounts();
+    s.select(0);
+    if let Some(id) = s.rows.first().map(|r| r.id) {
+        s.open_message(id);
+    }
+}
+
 fn scene_add_dialog_tiles(s: &mut State) {
     scene_empty(s);
     s.open_dialog();
@@ -2113,6 +2167,7 @@ const SCENES: &[Scene] = &[
     ("add-dialog-password-1", scene_add_dialog_password_1),
     ("add-dialog-password-60", scene_add_dialog_password_60),
     ("redesign", scene_redesign),
+    ("legacy-charsets", scene_legacy_charsets),
     ("compose", scene_compose),
     ("account-settings", scene_account_settings),
     ("account-edit", scene_account_edit),

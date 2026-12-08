@@ -294,3 +294,17 @@ fn japanese_main_window_controls_are_in_view() {
     assert_eq!(name_states(&tree, "mailbox-all").0, "受信トレイ");
     assert_eq!(name_states(&tree, "btn-settings").0, "設定");
 }
+
+/// Japanese mail in ISO-2022-JP (raw headers and encoded-words), Shift_JIS and EUC-JP shows as
+/// text in the list and the open reader, with no escape bytes left.
+#[test]
+fn legacy_japanese_charsets_show_as_text() {
+    let (tree, stderr) = render("legacy-charsets", 1280, 800);
+    let all = tree.to_string();
+    assert!(!all.contains("\\u001b"), "escape bytes in the tree:\n{stderr}");
+    for t in ["FAX 受信のお知らせ", "山田太郎", "会議の議事録", "請求書の送付について", "システム更新のお知らせ", "いつもご利用ありがとうございます。"] {
+        assert!(all.contains(t), "{t} is not shown");
+    }
+    let subject = find(&tree, "reader-subject").expect("the reader is open");
+    assert!(subject.to_string().contains("FAX 受信のお知らせ"), "reader subject: {subject}");
+}
