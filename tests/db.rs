@@ -76,7 +76,7 @@ fn schema_is_created_with_its_version_and_tables() {
     let s = Scratch::new("schema");
     let conn = s.db();
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     for table in ["accounts", "account_stats", "messages", "settings"] {
         let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "missing table {table}");
