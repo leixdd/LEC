@@ -1,3 +1,5 @@
 /target
 /.worktrees
 /dist
+/packaging/arch/*
+!/packaging/arch/PKGBUILD

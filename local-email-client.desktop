@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Local Email Client
+Comment=Download POP3 and IMAP mail as .eml files and send plain-text mail
+Exec=local-email-client
+Terminal=false
+Categories=Network;Email;
+StartupWMClass=local-email-client
