@@ -579,7 +579,7 @@ fn settings_dialog(s: &State, p: &Pal, win_h: f32) -> Option<El> {
     let pw_label = tr(if e.google { "New app password" } else { "New password" });
     body = body
         .child(col().w_full().gap(3.0).child(p.m(trf!("{label} (leave blank to keep the saved one)", label = pw_label), SMALL).wrap())
-            .child(text_input(&e.password, BODY).secure().key("acct-password").label(pw_label).placeholder(tr("Unchanged"), p.muted)
+            .child(text_input(&e.password, BODY).secure().single_line().key("acct-password").label(pw_label).placeholder(tr("Unchanged"), p.muted)
                 .color(p.text).w_full().h(32.0).px(8.0).radius(6.0).fill(p.bg).border(1.0, p.line)
                 .on_edit(|s: &mut State| f(s, |e| &mut e.password))))
         .child(col().w_full().gap(3.0).child(p.m(tr("Download folder"), SMALL))
@@ -647,58 +647,63 @@ fn tile(p: &Pal, key: &str, glyph: &str, name: &str, hue: f32, prov: Provider) -
         .child(p.t(name, BODY))
 }
 
-fn add_dialog(s: &State, p: &Pal) -> El {
+/// `win_h` is the window height: the header and footer stay in view and the form scrolls
+/// between them, as in [`settings_panel`].
+fn add_dialog(s: &State, p: &Pal, win_h: f32) -> El {
     let f = &s.form;
     let header = row().w_full().gap(8.0)
         .child(p.t(tr("Add account"), HEAD).grow(1.0))
         .child(close_button(p, "btn-dialog-close", |s| s.close_dialog()));
-    let mut panel = col().key("add-dialog").role("dialog").label(tr("Add account")).w(480.0).padding(20.0).gap(12.0).radius(12.0)
+    let panel = col().key("add-dialog").role("dialog").label(tr("Add account")).w(480.0).padding(20.0).gap(12.0).radius(12.0)
         .fill(p.side).border(1.0, p.line)
         .modal(false, |s: &mut State| s.close_dialog())
         .child(header);
+    // No `.grow()` on the viewport (see `settings_panel`): it takes its content's height up to `max`.
+    let scroll = |body: El, footer: f32| col().key("add-dialog-body").w_full().max_h(add_body_max(win_h, footer))
+        .scroll(ScrollSpec { stick_bottom: false }).child(body);
     let Some(prov) = f.provider else {
-        return panel
+        return panel.child(scroll(col().w_full().gap(12.0)
             .child(p.t(tr("Choose your account type."), BODY))
             .child(row().w_full().gap(12.0).center()
                 .child(tile(p, "tile-google", "G", "Google", 25.0, Provider::Google))
                 .child(tile(p, "tile-pop", "P", "POP", 150.0, Provider::Pop))
-                .child(tile(p, "tile-imap", "I", "IMAP", 250.0, Provider::Imap)));
+                .child(tile(p, "tile-imap", "I", "IMAP", 250.0, Provider::Imap))), 0.0));
     };
     let heading = tr(match prov {
         Provider::Google => "Google account",
         Provider::Pop => "POP account settings",
         Provider::Imap => "IMAP account settings",
     });
-    panel = panel
+    let mut body = col().w_full().gap(12.0)
         .child(el().key("btn-back").role("link").label(tr("Back")).h(32.0).on_press(|s: &mut State| s.back())
             .child(text(tr("← Back")).font(SMALL).color(p.accent)))
         .child(p.t(heading, HEAD))
         .child(p.field("field-display-name", tr("Display name"), &f.name, |s| &mut s.form.name))
         .child(p.field("field-email", tr("Email"), &f.email, |s| &mut s.form.email));
     if prov != Provider::Google {
-        panel = panel.child(p.field("field-username", tr("Username (defaults to the email)"), &f.username, |s| &mut s.form.username));
+        body = body.child(p.field("field-username", tr("Username (defaults to the email)"), &f.username, |s| &mut s.form.username));
     }
     let pw_label = tr(if prov == Provider::Google { "App password" } else { "Password" });
-    panel = panel.child(col().w_full().gap(3.0).child(p.m(pw_label, SMALL))
-        .child(text_input(&f.password, BODY).secure().key("field-password").label(pw_label).placeholder(pw_label, p.muted)
+    body = body.child(col().w_full().gap(3.0).child(p.m(pw_label, SMALL))
+        .child(text_input(&f.password, BODY).secure().single_line().key("field-password").label(pw_label).placeholder(pw_label, p.muted)
             .color(p.text).w_full().h(32.0).px(8.0).radius(6.0).fill(p.bg).border(1.0, p.line)
             .on_edit(|s: &mut State| &mut s.form.password)));
     if prov == Provider::Google {
-        panel = panel
+        body = body
             .child(p.m(tr("Create an app password at myaccount.google.com/apppasswords (needs 2-Step Verification)."), SMALL).wrap())
             .child(p.stat("google-server", tr("Server"), "imap.gmail.com:993".into(), None))
             .child(p.stat("google-smtp-server", tr("Outgoing"), format!("{}:465", crate::GMAIL_SMTP), None));
     } else {
-        panel = panel.child(p.m(tr("INCOMING MAIL"), SECTION)).child(row().w_full().gap(6.0)
+        body = body.child(p.m(tr("INCOMING MAIL"), SECTION)).child(row().w_full().gap(6.0)
             .child(col().grow(1.0).child(p.field("field-host", tr("Server"), &f.host, |s| &mut s.form.host)))
             .child(col().w(80.0).child(p.field("field-port", tr("Port"), &f.port, |s| &mut s.form.port))));
-        panel = panel.child(p.m(tr("OUTGOING MAIL (SMTP)"), SECTION)).child(row().w_full().gap(6.0)
+        body = body.child(p.m(tr("OUTGOING MAIL (SMTP)"), SECTION)).child(row().w_full().gap(6.0)
             .child(col().grow(1.0).child(p.field("field-smtp-host", tr("Server"), &f.smtp_host, |s| &mut s.form.smtp_host)))
             .child(col().w(80.0).child(p.field("field-smtp-port", tr("Port"), &f.smtp_port, |s| &mut s.form.smtp_port))))
             .child(security_picker(p, "field-smtp-security", f.smtp_security, |s, sec| s.set_form_security(sec)));
     }
     let folder = f.folder.as_ref().map_or(tr("Choose download folder…").into(), |p| p.display().to_string());
-    panel = panel
+    body = body
         .child(p.m(tr("The connection is always encrypted (SSL/TLS)."), SMALL))
         .child(col().w_full().gap(3.0).child(p.m(tr("Download folder"), SMALL))
             .child(p.button("field-folder", &folder, false).w_full().on_press_tx(|_: &mut State, tx| {
@@ -709,11 +714,24 @@ fn add_dialog(s: &State, p: &Pal) -> El {
                     Err(e) => s.form.error = Some(trf!("Folder dialog failed: {error}", error = e)),
                 });
             })));
+    // The error (at most 3 lines) and the button stay below the scrolling body, always in view.
+    let mut footer = col().key("add-dialog-footer").w_full().gap(8.0);
     if let Some(e) = &f.error {
-        panel = panel.child(text(e.clone()).key("dialog-error").font(BODY).color(if f.saving { p.muted } else { p.error }).wrap());
+        footer = footer.child(text(e.clone()).key("dialog-error").font(BODY).color(if f.saving { p.muted } else { p.error }).wrap().max_lines(3));
     }
-    panel.child(row().w_full().child(el().grow(1.0))
-        .child(p.button("btn-add-account", tr(if f.saving { "Saving…" } else { "Add account" }), !f.saving).px(18.0).on_press(|s: &mut State| s.add_account())))
+    footer = footer.child(row().w_full().child(el().grow(1.0))
+        .child(p.button("btn-add-account", tr(if f.saving { "Saving…" } else { "Add account" }), !f.saving).px(18.0).on_press(|s: &mut State| s.add_account())));
+    // The footer and the gap above it: the button (32), and the error's 3 BODY lines (65) and gap (8).
+    let footer_h = 12.0 + 32.0 + if f.error.is_some() { 73.0 } else { 0.0 };
+    panel.child(scroll(body, footer_h)).child(footer)
+}
+
+/// Most of the window height the Add account body may take before it scrolls: the window less
+/// the modal's padding (16 × 2), the panel's padding (20 × 2) and border (1 × 2), its header
+/// (32) and the gap below it (12), `footer` (the footer and the gap above it) and a margin (8).
+/// At the default 1280×800 the whole POP/IMAP form fits without scrolling.
+fn add_body_max(win_h: f32, footer: f32) -> f32 {
+    (win_h - 32.0 - 40.0 - 2.0 - 32.0 - 12.0 - footer - 8.0).max(120.0)
 }
 
 /// The app Settings modal: a section list on the left, the open section on the right.
@@ -1032,7 +1050,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let overlay = if s.compose.open {
         Some(compose_dialog(s, &p))
     } else if s.form.open {
-        Some(add_dialog(s, &p))
+        Some(add_dialog(s, &p, cx.window_size().1))
     } else if s.prefs_open {
         Some(prefs_dialog(s, &p, system))
     } else if s.remove.is_some() {

@@ -233,8 +233,8 @@ fn snap(scene: &str, w: u32, h: u32) -> (Value, Vec<u8>, usize, f64) {
 
 /// How many separate runs of bright columns (mask bullets) the field keyed `key` draws, and the
 /// field's height in points.
-fn bullets(scene: &str, key: &str) -> (usize, f64) {
-    let (tree, px, width, scale) = snap(scene, 1280, 800);
+fn bullets(scene: &str, key: &str, h: u32) -> (usize, f64) {
+    let (tree, px, width, scale) = snap(scene, 1280, h);
     let r = rect(find(&tree, key).unwrap_or_else(|| panic!("{scene}: no {key}")));
     // Inside the border and padding: 3 pt in from each edge.
     let (x0, x1) = (((r[0] + 3.0) * scale) as usize, ((r[0] + r[2] - 3.0) * scale) as usize);
@@ -257,15 +257,16 @@ fn bullets(scene: &str, key: &str) -> (usize, f64) {
 
 #[test]
 fn password_fields_mask_one_bullet_per_character_on_one_line() {
-    // One character typed: one bullet, not a fixed run of twelve.
-    for (scene, key) in [("add-dialog-password-1", "field-password"), ("account-edit-password-1", "acct-password")] {
-        let (runs, h) = bullets(scene, key);
+    // One character typed: one bullet, not a fixed run of twelve. Account edit is taller than
+    // 800 pt; at 1200 its password field is in view without scrolling.
+    for (scene, key, win_h) in [("add-dialog-password-1", "field-password", 800), ("account-edit-password-1", "acct-password", 1200)] {
+        let (runs, h) = bullets(scene, key, win_h);
         assert_eq!(runs, 1, "{scene}: {key} draws {runs} bullets for 1 character");
         assert!((h - 32.0).abs() < 0.5, "{scene}: {key} is {h} pt tall");
     }
     // Sixty characters: more bullets than the field shows, on one line; the field and the
     // dialog keep their size.
-    let (runs, h) = bullets("add-dialog-password-60", "field-password");
+    let (runs, h) = bullets("add-dialog-password-60", "field-password", 800);
     assert!(runs > 20, "a 60-character password draws only {runs} bullets");
     assert!((h - 32.0).abs() < 0.5, "field-password is {h} pt tall with 60 characters");
     let (short, _) = render("add-dialog-password-1", 1280, 800);
