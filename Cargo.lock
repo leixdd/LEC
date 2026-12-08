@@ -1543,6 +1543,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "mail-parser",
+ "png",
  "rune",
  "rusqlite",
  "rustls",

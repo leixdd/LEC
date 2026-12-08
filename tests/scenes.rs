@@ -165,6 +165,115 @@ fn japanese_dialogs_fit_like_the_english_ones() {
     assert_eq!(name_states(&tree, "btn-remove-confirm").0, "アカウントを削除");
 }
 
+/// The window sizes the Add account dialog must fit: the default, shorter windows a tiling
+/// window manager gives, and the minimum.
+const ADD_SIZES: [(u32, u32); 4] = [(1280, 800), (1280, 600), (900, 480), (640, 480)];
+
+#[test]
+fn add_dialog_fits_the_window_with_its_header_and_footer_in_view() {
+    for (w, h) in ADD_SIZES {
+        for scene in ["add-dialog-tiles", "ja-add-dialog-tiles"] {
+            check_in(scene, "add-dialog", w, h, &["btn-dialog-close", "tile-google", "tile-pop", "tile-imap"]);
+        }
+        // The forms: the close button and Add account stay in view, the body scrolls.
+        for scene in ["add-dialog-pop", "ja-add-dialog-pop", "add-dialog-google", "ja-add-dialog-google", "add-dialog-error", "ja-add-dialog-error"] {
+            check_in(scene, "add-dialog", w, h, &["btn-dialog-close", "btn-back", "field-display-name", "btn-add-account"]);
+        }
+    }
+}
+
+#[test]
+fn add_dialog_long_error_is_capped_and_in_view() {
+    for (w, h) in ADD_SIZES {
+        for scene in ["add-dialog-error", "ja-add-dialog-error"] {
+            let (tree, _) = render(scene, w, h);
+            let d = rect(find(&tree, "add-dialog").expect("no add-dialog"));
+            let e = rect(find(&tree, "dialog-error").unwrap_or_else(|| panic!("{scene}: no dialog-error")));
+            assert!(e[3] > 0.0 && inside(e, d), "{scene} at {w}x{h}: dialog-error {e:?} is not inside the dialog {d:?}");
+            // Three BODY lines, with a little slack.
+            assert!(e[3] <= 66.0, "{scene} at {w}x{h}: dialog-error is {} pt tall, more than 3 lines", e[3]);
+            let win = [0.0, 0.0, w as f64, h as f64];
+            assert!(inside(d, win), "{scene} at {w}x{h}: dialog {d:?} is outside the window");
+            let b = rect(find(&tree, "btn-add-account").expect("no btn-add-account"));
+            assert!(inside(b, win), "{scene} at {w}x{h}: Add account {b:?} is outside the window");
+            assert!(b[1] >= e[1] + e[3] - 0.5, "{scene} at {w}x{h}: Add account {b:?} overlaps the error {e:?}");
+        }
+    }
+}
+
+/// Renders `scene` at `w`×`h` to a screenshot and a tree; returns the tree, the RGBA pixels,
+/// the image width in pixels and the scale (pixels per point).
+fn snap(scene: &str, w: u32, h: u32) -> (Value, Vec<u8>, usize, f64) {
+    let dir = std::env::temp_dir().join(format!("lec-scene-snap-{scene}-{w}x{h}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tree, png_path) = (dir.join("tree.json"), dir.join("snap.png"));
+    let out = Command::new(env!("CARGO_BIN_EXE_local-email-client"))
+        .args(["--scene", scene, "--size", &format!("{w}x{h}"), "--settle", "--snap"])
+        .arg(&png_path)
+        .arg("--tree")
+        .arg(&tree)
+        .env("HOME", &dir)
+        .env("TMPDIR", &dir)
+        .env_remove("LOCAL_EMAIL_CLIENT_DB")
+        .env_remove("LOCAL_EMAIL_CLIENT_CONFIG")
+        .output()
+        .expect("run the app headless");
+    assert!(out.status.success(), "{scene} failed: {}", String::from_utf8_lossy(&out.stderr));
+    let v = serde_json::from_slice(&std::fs::read(&tree).unwrap()).unwrap();
+    let mut dec = png::Decoder::new(std::io::Cursor::new(std::fs::read(&png_path).unwrap()));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!(info.color_type, png::ColorType::Rgba, "{scene}: unexpected PNG colour type");
+    std::fs::remove_dir_all(&dir).ok();
+    let width = info.width as usize;
+    (v, buf, width, width as f64 / w as f64)
+}
+
+/// How many separate runs of bright columns (mask bullets) the field keyed `key` draws, and the
+/// field's height in points.
+fn bullets(scene: &str, key: &str) -> (usize, f64) {
+    let (tree, px, width, scale) = snap(scene, 1280, 800);
+    let r = rect(find(&tree, key).unwrap_or_else(|| panic!("{scene}: no {key}")));
+    // Inside the border and padding: 3 pt in from each edge.
+    let (x0, x1) = (((r[0] + 3.0) * scale) as usize, ((r[0] + r[2] - 3.0) * scale) as usize);
+    let (y0, y1) = (((r[1] + 3.0) * scale) as usize, ((r[1] + r[3] - 3.0) * scale) as usize);
+    let bright = |x: usize| (y0..y1).any(|y| {
+        let i = (y * width + x) * 4;
+        (px[i] as u32 + px[i + 1] as u32 + px[i + 2] as u32) / 3 > 140
+    });
+    let mut runs = 0;
+    let mut prev = false;
+    for x in x0..x1 {
+        let b = bright(x);
+        if b && !prev {
+            runs += 1;
+        }
+        prev = b;
+    }
+    (runs, r[3])
+}
+
+#[test]
+fn password_fields_mask_one_bullet_per_character_on_one_line() {
+    // One character typed: one bullet, not a fixed run of twelve.
+    for (scene, key) in [("add-dialog-password-1", "field-password"), ("account-edit-password-1", "acct-password")] {
+        let (runs, h) = bullets(scene, key);
+        assert_eq!(runs, 1, "{scene}: {key} draws {runs} bullets for 1 character");
+        assert!((h - 32.0).abs() < 0.5, "{scene}: {key} is {h} pt tall");
+    }
+    // Sixty characters: more bullets than the field shows, on one line; the field and the
+    // dialog keep their size.
+    let (runs, h) = bullets("add-dialog-password-60", "field-password");
+    assert!(runs > 20, "a 60-character password draws only {runs} bullets");
+    assert!((h - 32.0).abs() < 0.5, "field-password is {h} pt tall with 60 characters");
+    let (short, _) = render("add-dialog-password-1", 1280, 800);
+    let (long, _) = render("add-dialog-password-60", 1280, 800);
+    let (a, b) = (rect(find(&short, "add-dialog").unwrap()), rect(find(&long, "add-dialog").unwrap()));
+    assert_eq!(a, b, "the dialog changed size with the password length");
+}
+
 #[test]
 fn japanese_main_window_controls_are_in_view() {
     for scene in ["redesign", "ja-redesign"] {
