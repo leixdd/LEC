@@ -19,6 +19,8 @@ optdepends=(
   'libxi: X11 sessions'
   'libxkbcommon-x11: X11 sessions'
 )
+# makepkg's LTO turns the bundled C (SQLite, ring) into GCC LTO objects rust-lld can't link.
+options=('!lto')
 source=("$pkgname::git+file://${startdir%/packaging/arch}")
 sha256sums=('SKIP')
 
