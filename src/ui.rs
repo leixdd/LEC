@@ -1972,6 +1972,31 @@ fn scene_add_dialog_pop(s: &mut State) {
     s.choose(Provider::Pop);
 }
 
+fn scene_add_dialog_google(s: &mut State) {
+    scene_empty(s);
+    s.choose(Provider::Google);
+}
+
+/// The POP form after a failed password save, with the long message a Secret Service failure
+/// gives on Linux. Scenes never touch the credential store: the error is set directly.
+fn scene_add_dialog_error(s: &mut State) {
+    scene_add_dialog_pop(s);
+    let cause = "credential store failed: Platform secure storage failure: zbus error: org.freedesktop.DBus.Error.ServiceUnknown: The name org.freedesktop.secrets was not provided by any .service files. Is a Secret Service provider (gnome-keyring, KWallet or KeePassXC) installed, running and unlocked?";
+    s.form.error = Some(trf!("Could not save password: {error}", error = cause));
+}
+
+/// The POP form with a one-character password typed.
+fn scene_add_dialog_password_1(s: &mut State) {
+    scene_add_dialog_pop(s);
+    s.form.password = TextEdit::new("x");
+}
+
+/// The POP form with a 60-character password typed.
+fn scene_add_dialog_password_60(s: &mut State) {
+    scene_add_dialog_pop(s);
+    s.form.password = TextEdit::new("x".repeat(60));
+}
+
 /// The redesign mailbox with the compose modal open.
 fn scene_compose(s: &mut State) {
     scene_redesign(s);
@@ -2008,6 +2033,14 @@ fn scene_account_edit(s: &mut State) {
     scene_redesign(s);
     s.show_settings = true;
     s.start_edit();
+}
+
+/// Account settings in edit mode with a one-character new password typed.
+fn scene_account_edit_password_1(s: &mut State) {
+    scene_account_edit(s);
+    if let Some(e) = s.edit.as_mut() {
+        e.password = TextEdit::new("x");
+    }
 }
 
 /// Two accounts with Settings › Language open.
@@ -2050,6 +2083,14 @@ fn scene_ja_add_dialog_pop(s: &mut State) {
     scene_add_dialog_pop(s);
     ja(s);
 }
+fn scene_ja_add_dialog_google(s: &mut State) {
+    scene_add_dialog_google(s);
+    ja(s);
+}
+fn scene_ja_add_dialog_error(s: &mut State) {
+    scene_add_dialog_error(s);
+    ja(s);
+}
 fn scene_ja_remove_account(s: &mut State) {
     scene_remove_account(s);
     ja(s);
@@ -2067,10 +2108,15 @@ const SCENES: &[Scene] = &[
     ("two-accounts", scene_two_accounts),
     ("add-dialog-tiles", scene_add_dialog_tiles),
     ("add-dialog-pop", scene_add_dialog_pop),
+    ("add-dialog-google", scene_add_dialog_google),
+    ("add-dialog-error", scene_add_dialog_error),
+    ("add-dialog-password-1", scene_add_dialog_password_1),
+    ("add-dialog-password-60", scene_add_dialog_password_60),
     ("redesign", scene_redesign),
     ("compose", scene_compose),
     ("account-settings", scene_account_settings),
     ("account-edit", scene_account_edit),
+    ("account-edit-password-1", scene_account_edit_password_1),
     ("remove-account", scene_remove_account),
     ("settings-mcp", scene_settings_mcp),
     ("settings-language", scene_settings_language),
@@ -2081,6 +2127,8 @@ const SCENES: &[Scene] = &[
     ("ja-account-edit", scene_ja_account_edit),
     ("ja-add-dialog-tiles", scene_ja_add_dialog_tiles),
     ("ja-add-dialog-pop", scene_ja_add_dialog_pop),
+    ("ja-add-dialog-google", scene_ja_add_dialog_google),
+    ("ja-add-dialog-error", scene_ja_add_dialog_error),
     ("ja-remove-account", scene_ja_remove_account),
     ("ja-compose", scene_ja_compose),
 ];
