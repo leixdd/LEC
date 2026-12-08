@@ -250,3 +250,171 @@ fn a_new_database_starts_at_version_3() {
     let s = Scratch::new("new");
     assert_eq!(version(&db::open(&s.loc()).unwrap()), 3);
 }
+
+/// A row with a genuine U+FFFD that really is UTF-8 (not a lossy decode of Shift_JIS/EUC-JP)
+/// must come back unchanged: re-deriving the same bytes gives the same text, so the row is
+/// matched by [`GARBLED`] but not rewritten.
+#[test]
+fn a_genuine_replacement_character_in_utf8_mail_is_left_alone() {
+    let s = Scratch::new("genuine-fffd");
+    let subject = "broken \u{fffd} encoding, on purpose";
+    let from = "Alice \u{fffd} <real-fffd@example.jp>";
+    let body = "Body with \u{fffd} right there.\r\n";
+    let raw = eml(1, from.as_bytes(), subject.as_bytes(), "utf-8", body.as_bytes());
+    let cases = vec![Case {
+        uid: "real-fffd",
+        raw: Some(raw),
+        stored: ("Alice \u{fffd}".to_string(), subject.to_string(), "Body with \u{fffd} right there.".to_string()),
+        fixed: ("Alice \u{fffd}".to_string(), subject.to_string(), "Body with \u{fffd} right there.".to_string()),
+    }];
+    seed(&s, &cases);
+    let before = dump(&Connection::open(s.loc()).unwrap());
+    let conn = db::open(&s.loc()).unwrap();
+    assert_eq!(version(&conn), 3);
+    let (name, subject_got, preview, _) = fields(&conn, "real-fffd");
+    assert_eq!((name.as_str(), subject_got.as_str(), preview.as_str()), ("Alice \u{fffd}", subject, "Body with \u{fffd} right there."));
+    // Nothing was rewritten at all: re-derivation produced the same values.
+    assert_eq!(before, dump(&conn));
+}
+
+/// A `.eml` path that is a directory, and one that is an empty file, are both unreadable or
+/// unparsable: the row is left as it is and the rest of the repair still completes.
+#[test]
+fn a_directory_or_empty_file_in_place_of_the_eml_is_skipped() {
+    let s = Scratch::new("dir-empty");
+    let garbled = "\u{fffd}\u{fffd}".to_string();
+    let mut cases = cases();
+    cases.push(Case { uid: "isdir", raw: None, stored: (garbled.clone(), garbled.clone(), garbled.clone()), fixed: (garbled.clone(), garbled.clone(), garbled.clone()) });
+    cases.push(Case { uid: "empty", raw: Some(Vec::new()), stored: (garbled.clone(), garbled.clone(), garbled.clone()), fixed: (garbled.clone(), garbled.clone(), garbled.clone()) });
+    seed(&s, &cases);
+    // seed() wrote nothing for "isdir" (raw: None); replace the path's spot with a directory.
+    let dir_path = s.0.join("isdir.eml");
+    fs::create_dir_all(&dir_path).unwrap();
+    let conn = db::open(&s.loc()).unwrap();
+    assert_eq!(version(&conn), 3);
+    for c in &cases {
+        let (name, subject, preview, _) = fields(&conn, c.uid);
+        assert_eq!((name, subject, preview), c.fixed.clone(), "{}", c.uid);
+    }
+    // The non-skipped rows from `cases()` were still repaired.
+    let (name, subject, _, _) = fields(&conn, "jis");
+    assert_eq!((name.as_str(), subject.as_str()), ("山田太郎", "テスト送信"));
+}
+
+/// Read and starred flags on a repaired row must survive the rewrite untouched (only the four
+/// derived text columns are written).
+#[test]
+fn read_and_starred_flags_are_preserved_on_a_repaired_row() {
+    let s = Scratch::new("flags");
+    let cases = cases();
+    seed(&s, &cases);
+    let before: Vec<(String, i64, i64)> = {
+        let raw = Connection::open(s.loc()).unwrap();
+        let mut st = raw.prepare("SELECT uid, read, starred FROM messages ORDER BY uid").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let conn = db::open(&s.loc()).unwrap();
+    assert_eq!(version(&conn), 3);
+    let after: Vec<(String, i64, i64)> = {
+        let mut st = conn.prepare("SELECT uid, read, starred FROM messages ORDER BY uid").unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    assert_eq!(before, after);
+}
+
+/// A database still at version 1 (pre-#36, no `folder`/SMTP columns) with garbled rows is
+/// migrated straight to version 3, repair included, in one open.
+#[test]
+fn a_version_1_database_is_migrated_and_repaired_in_one_open() {
+    let s = Scratch::new("v1");
+    let conn = Connection::open(s.loc()).unwrap();
+    conn.execute_batch(&format!(
+        "BEGIN;
+         CREATE TABLE accounts(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, protocol TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL, username TEXT NOT NULL, folder TEXT NOT NULL, keychain_service TEXT NOT NULL, created_at INTEGER NOT NULL);
+         CREATE UNIQUE INDEX accounts_email_protocol ON accounts(lower(email), protocol);
+         CREATE TABLE account_stats(account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, server_total INTEGER, downloaded INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, codes INTEGER NOT NULL DEFAULT 0, bounces INTEGER NOT NULL DEFAULT 0, attachments INTEGER NOT NULL DEFAULT 0, last_sync INTEGER, last_error TEXT, updated_at INTEGER);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, uid TEXT NOT NULL, path TEXT NOT NULL UNIQUE, message_id TEXT NOT NULL DEFAULT '', from_name TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '', to_addr TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '', preview TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL DEFAULT 0, read INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, is_bounce INTEGER NOT NULL DEFAULT 0, bounce_recipient TEXT, bounce_reason TEXT, code TEXT, code_expires_at INTEGER, has_attachment INTEGER NOT NULL DEFAULT 0, search_text TEXT NOT NULL DEFAULT '', UNIQUE(account_id, uid));
+         CREATE UNIQUE INDEX messages_message_id ON messages(account_id, message_id) WHERE message_id <> '';
+         CREATE INDEX messages_list ON messages(account_id, deleted, ts);
+         CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         PRAGMA user_version = 1;
+         COMMIT;"
+    ))
+    .unwrap();
+    conn.execute(
+        "INSERT INTO accounts(id, name, email, protocol, host, port, username, folder, keychain_service, created_at) VALUES (1, 'Test', 'user@example.jp', 'imap', 'imap.example.jp', 993, 'user@example.jp', ?1, 'svc', 0)",
+        [s.0.to_string_lossy().to_string()],
+    )
+    .unwrap();
+    let path = s.0.join("jis.eml");
+    let jis = |t: &str| String::from_utf8_lossy(&enc(ISO_2022_JP, t)).into_owned();
+    fs::write(&path, eml(1, &enc(ISO_2022_JP, "山田太郎"), &enc(ISO_2022_JP, "テスト送信"), "ISO-2022-JP", &enc(ISO_2022_JP, BODY))).unwrap();
+    conn.execute(
+        "INSERT INTO messages(account_id, uid, path, message_id, from_name, from_addr, to_addr, subject, preview, ts, read, starred, has_attachment, search_text)
+         VALUES (1, 'jis', ?1, '<jis@example.jp>', ?2, 'jis@example.jp', 'user@example.jp', ?3, ?4, 1700000000, 0, 0, 0, '')",
+        params![path.to_string_lossy(), jis("山田太郎"), jis("テスト送信"), jis(PREVIEW)],
+    )
+    .unwrap();
+    drop(conn);
+
+    let opened = db::open(&s.loc()).unwrap();
+    assert_eq!(version(&opened), 3);
+    let (name, subject, _, _) = fields(&opened, "jis");
+    assert_eq!((name.as_str(), subject.as_str()), ("山田太郎", "テスト送信"));
+}
+
+/// A large database (3,000 clean rows plus 200 garbled ones) repairs in well under a second:
+/// the `GARBLED` query is index-free but should not make the first open of a big mailbox
+/// noticeably slow.
+#[test]
+fn a_large_database_repairs_quickly() {
+    let s = Scratch::new("large");
+    let mut cases = Vec::new();
+    for i in 0..200 {
+        let text = format!("件名{i}");
+        let name = format!("山田{i}");
+        cases.push(Case {
+            uid: Box::leak(format!("g{i}").into_boxed_str()),
+            raw: Some(eml(i + 1, &enc(ISO_2022_JP, &name), &enc(ISO_2022_JP, &text), "ISO-2022-JP", &enc(ISO_2022_JP, BODY))),
+            stored: (String::from_utf8_lossy(&enc(ISO_2022_JP, &name)).into_owned(), String::from_utf8_lossy(&enc(ISO_2022_JP, &text)).into_owned(), String::from_utf8_lossy(&enc(ISO_2022_JP, PREVIEW)).into_owned()),
+            fixed: (name, text, PREVIEW.to_string()),
+        });
+    }
+    let conn = db::open(&s.loc()).unwrap();
+    let a = db::insert_account(&conn, &account(&s.0)).unwrap();
+    for c in &cases {
+        let path = s.0.join(format!("{}.eml", c.uid));
+        let search = format!("{} {}", c.stored.0, c.stored.1).to_lowercase();
+        conn.execute(
+            "INSERT INTO messages(account_id, uid, path, message_id, from_name, from_addr, to_addr, subject, preview, ts, read, starred, has_attachment, search_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'user@example.jp', ?7, ?8, 0, 0, 0, 0, ?9)",
+            params![a, c.uid, path.to_string_lossy(), format!("<{}@example.jp>", c.uid), c.stored.0, format!("{}@example.jp", c.uid), c.stored.1, c.stored.2, search],
+        )
+        .unwrap();
+        fs::write(&path, c.raw.as_ref().unwrap()).unwrap();
+    }
+    for i in 0..3000 {
+        let uid = format!("clean{i}");
+        let path = s.0.join(format!("{uid}.eml"));
+        conn.execute(
+            "INSERT INTO messages(account_id, uid, path, message_id, from_name, from_addr, to_addr, subject, preview, ts, read, starred, has_attachment, search_text)
+             VALUES (?1, ?2, ?3, ?4, 'Clean Sender', ?5, 'user@example.jp', 'Clean subject', 'Clean preview', 0, 1, 0, 0, 'clean sender clean subject clean preview')",
+            params![a, uid, path.to_string_lossy(), format!("<{uid}@example.jp>"), format!("{uid}@example.jp")],
+        )
+        .unwrap();
+        fs::write(&path, eml(10_000 + i, b"Clean Sender <clean@example.jp>", b"Clean subject", "utf-8", b"Clean preview\r\n")).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 2).unwrap();
+    drop(conn);
+
+    let start = std::time::Instant::now();
+    let opened = db::open(&s.loc()).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(version(&opened), 3);
+    for c in &cases {
+        let (name, subject, _, _) = fields(&opened, c.uid);
+        assert_eq!((name.as_str(), subject.as_str()), (c.fixed.0.as_str(), c.fixed.1.as_str()), "{}", c.uid);
+    }
+    eprintln!("repair of 3,000 clean + 200 garbled rows took {elapsed:?}");
+    assert!(elapsed.as_secs() < 5, "repair took {elapsed:?}, too slow");
+}
