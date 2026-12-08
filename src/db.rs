@@ -424,13 +424,16 @@ pub fn reconcile(conn: &Connection, a: &Account) -> Result<usize> {
         let mut st = conn.prepare("SELECT uid FROM messages WHERE account_id = ?1")?;
         st.query_map([a.id], |r| r.get(0))?.collect::<Result<_>>()?
     };
-    let new: Vec<(PathBuf, String)> = dir
+    let mut new: Vec<(PathBuf, String)> = dir
         .flatten()
         .map(|e| e.path())
         .filter(|p| !known.contains(p.to_string_lossy().as_ref()))
         .filter_map(|p| p.file_name().and_then(|n| n.to_str()).and_then(crate::uid_from_file_name).map(|uid| (p, uid)))
         .filter(|(_, uid)| !known_uids.contains(uid))
         .collect();
+    // By name, so the same copy of a duplicate is kept on every file system (Linux file systems
+    // list a directory in hash order, APFS sorted).
+    new.sort();
     // One transaction per batch: fast for thousands of files, without holding the write lock
     // (and blocking the UI's read/star writes) for the whole import.
     let mut parsed = 0;
