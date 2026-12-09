@@ -801,8 +801,13 @@ fn only_listed_files_inside_the_folder_are_deleted() {
         fs::write(folder.join(f), b"x").unwrap();
     }
     fs::write(outside.join("9.eml"), b"x").unwrap();
+    // A symlink pointing outside. Windows allows one only with Developer Mode or as admin:
+    // without it the link is simply not there (and not listed as kept).
     #[cfg(unix)]
-    std::os::unix::fs::symlink(outside.join("9.eml"), folder.join("link.eml")).unwrap();
+    let linked = std::os::unix::fs::symlink(outside.join("9.eml"), folder.join("link.eml")).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(outside.join("9.eml"), folder.join("link.eml")).is_ok();
+    assert!(linked || cfg!(windows), "could not create the symlink");
     let listed = [
         folder.join("1.eml"),
         folder.join("2.eml"),
@@ -818,12 +823,12 @@ fn only_listed_files_inside_the_folder_are_deleted() {
     for gone in ["1.eml", "2.eml", "2.eml.part", "sub/3.eml"] {
         assert!(!folder.join(gone).exists(), "{gone} should be deleted");
     }
-    for kept in ["foreign.eml", "notes.txt", "link.eml"] {
+    for kept in ["foreign.eml", "notes.txt", "link.eml"].into_iter().filter(|k| linked || *k != "link.eml") {
         assert!(fs::symlink_metadata(folder.join(kept)).is_ok(), "{kept} must survive");
     }
     assert!(folder.is_dir() && folder.join("sub").is_dir(), "folders are never removed");
     assert!(outside.join("9.eml").is_file(), "a file outside the folder is never deleted");
-    assert_eq!(problems.iter().filter(|p| p.starts_with("Kept")).count(), 4, "{problems:?}");
+    assert_eq!(problems.iter().filter(|p| p.starts_with("Kept")).count(), if linked { 4 } else { 3 }, "{problems:?}");
     // A missing folder is not an error, and deletes nothing.
     assert_eq!(local_email_client::delete_message_files(&s.0.join("nope"), &listed).0, 0);
 }
