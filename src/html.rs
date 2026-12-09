@@ -1,0 +1,972 @@
+//! HTML mail → a small document model the reader draws with rune primitives (rune has no web
+//! view). The HTML is parsed with html5ever (through `scraper`), which repairs malformed mail
+//! the way a browser does, then walked into [`Block`]s.
+//!
+//! Sanitized by construction: only the elements below are converted, everything else passes
+//! its text through or is dropped. `script`, `style`, `iframe`, `object`, `embed`, `form` and
+//! its controls, `head`, `template`, `svg`, `math` and hidden content (`display:none`,
+//! `hidden`, …) are dropped with their contents. Only `http:`, `https:` and `mailto:` links
+//! are kept as links ([`safe_link`]); other hrefs (`javascript:`, `data:`, `file:`, relative)
+//! leave plain text. Nothing is ever executed or fetched here.
+
+use scraper::{Html, Node};
+
+/// An sRGB colour.
+pub type Rgb = [u8; 3];
+
+/// The paper the HTML is drawn on, its default text and its default link colour. Senders
+/// design for a light background, so their colours keep working on it.
+pub const PAPER: Rgb = [0xFF, 0xFF, 0xFF];
+pub const INK: Rgb = [0x1F, 0x23, 0x28];
+pub const LINK: Rgb = [0x0B, 0x57, 0xD0];
+
+/// The base text size, in points; headings and `font-size` scale from it.
+pub const BASE_SIZE: f32 = 14.0;
+
+/// Largest decoded `data:` image, in bytes.
+const DATA_LIMIT: usize = 5 * 1024 * 1024;
+
+/// A styled byte range of a [`Text`]. Ranges never overlap and are in order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Style {
+    pub start: usize,
+    pub end: usize,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub mono: bool,
+    /// Already adjusted for contrast against the background it sits on.
+    pub color: Option<Rgb>,
+    pub bg: Option<Rgb>,
+    /// Points; `None` is [`BASE_SIZE`].
+    pub size: Option<f32>,
+}
+
+/// A clickable byte range of a [`Text`]. `url` is always `http:`, `https:` or `mailto:`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkRange {
+    pub start: usize,
+    pub end: usize,
+    pub url: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Kind {
+    #[default]
+    Para,
+    /// `h1`..`h6`.
+    Heading(u8),
+    /// `pre`: whitespace kept, monospace.
+    Pre,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Align {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+/// A paragraph: text with style spans and links.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Text {
+    pub text: String,
+    pub styles: Vec<Style>,
+    pub links: Vec<LinkRange>,
+    pub kind: Kind,
+    pub align: Align,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImageSrc {
+    /// `cid:` — a MIME part of the message, by Content-ID (without `<>`).
+    Cid(String),
+    /// A `data:image/...;base64,` URI, decoded.
+    Data(Vec<u8>),
+    /// `http:` or `https:`, with its host (lowercase). Never fetched unless the host is trusted.
+    Remote { url: String, host: String },
+    /// Anything else (relative paths, `file:`, malformed): the alt text is shown.
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Image {
+    /// Position among the document's images, a stable key for its decoded pixels.
+    pub id: usize,
+    pub src: ImageSrc,
+    pub alt: String,
+    /// CSS pixels from the `width`/`height` attributes or the inline style.
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    /// The safe link the image sits in.
+    pub link: Option<String>,
+    pub align: Align,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cell {
+    pub blocks: Vec<Block>,
+    pub bg: Option<Rgb>,
+    pub header: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Block {
+    Text(Text),
+    List { ordered: bool, start: i64, items: Vec<Vec<Block>> },
+    Quote(Vec<Block>),
+    /// A table with at least one row of two or more cells (single-column layout tables are
+    /// flattened into their content). `border` when the table asks for cell borders.
+    Table { rows: Vec<Vec<Cell>>, border: bool },
+    /// A block with its own background colour (a `div` or a layout cell).
+    Boxed { bg: Rgb, blocks: Vec<Block> },
+    Image(Image),
+    Rule,
+}
+
+/// A converted HTML body.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Doc {
+    pub blocks: Vec<Block>,
+}
+
+impl Doc {
+    /// Every image, in document order.
+    pub fn images(&self) -> Vec<&Image> {
+        fn walk<'a>(blocks: &'a [Block], out: &mut Vec<&'a Image>) {
+            for b in blocks {
+                match b {
+                    Block::Image(i) => out.push(i),
+                    Block::List { items, .. } => items.iter().for_each(|it| walk(it, out)),
+                    Block::Quote(bs) | Block::Boxed { blocks: bs, .. } => walk(bs, out),
+                    Block::Table { rows, .. } => rows.iter().flatten().for_each(|c| walk(&c.blocks, out)),
+                    Block::Text(_) | Block::Rule => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.blocks, &mut out);
+        out
+    }
+
+    /// The hosts of the remote images, each once, in document order.
+    pub fn remote_hosts(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for i in self.images() {
+            if let ImageSrc::Remote { host, .. } = &i.src
+                && !out.contains(host)
+            {
+                out.push(host.clone());
+            }
+        }
+        out
+    }
+
+    /// Every `cid:` the document references.
+    pub fn cids(&self) -> Vec<&str> {
+        self.images().into_iter().filter_map(|i| if let ImageSrc::Cid(c) = &i.src { Some(c.as_str()) } else { None }).collect()
+    }
+
+    /// All the text, paragraphs joined by newlines (for tests and debugging).
+    pub fn plain(&self) -> String {
+        fn walk(blocks: &[Block], out: &mut Vec<String>) {
+            for b in blocks {
+                match b {
+                    Block::Text(t) => out.push(t.text.clone()),
+                    Block::List { items, .. } => items.iter().for_each(|it| walk(it, out)),
+                    Block::Quote(bs) | Block::Boxed { blocks: bs, .. } => walk(bs, out),
+                    Block::Table { rows, .. } => rows.iter().flatten().for_each(|c| walk(&c.blocks, out)),
+                    Block::Image(i) if !i.alt.is_empty() => out.push(format!("[{}]", i.alt)),
+                    Block::Image(_) | Block::Rule => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.blocks, &mut out);
+        out.join("\n")
+    }
+}
+
+// ---------- The HTML part of a message ----------
+
+/// A message's HTML body and the MIME parts it can reference by Content-ID.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Parts {
+    pub html: String,
+    /// Content-ID (without `<>`) → decoded bytes, for non-text parts.
+    pub cids: Vec<(String, Vec<u8>)>,
+}
+
+impl Parts {
+    /// The bytes of the part with Content-ID `cid` (exact match first, then ignoring case).
+    pub fn cid(&self, cid: &str) -> Option<&[u8]> {
+        let cid = cid.trim().trim_start_matches('<').trim_end_matches('>');
+        self.cids
+            .iter()
+            .find(|(c, _)| c == cid)
+            .or_else(|| self.cids.iter().find(|(c, _)| c.eq_ignore_ascii_case(cid)))
+            .map(|(_, b)| b.as_slice())
+    }
+}
+
+/// The message's `text/html` body, if it has one (a plain-text-only message has none), with
+/// its Content-ID parts.
+pub fn extract(raw: &[u8]) -> Option<Parts> {
+    use mail_parser::{MimeHeaders, PartType};
+    crate::derive::with_message(raw, |m, _| {
+        let m = m?;
+        let html = m.html_body.iter().find_map(|&id| match &m.parts.get(id as usize)?.body {
+            PartType::Html(h) => Some(h.as_ref()),
+            _ => None,
+        })?;
+        let cids = m
+            .parts
+            .iter()
+            .filter_map(|p| {
+                let cid = p.content_id()?.trim().trim_start_matches('<').trim_end_matches('>');
+                match &p.body {
+                    PartType::Binary(b) | PartType::InlineBinary(b) if !cid.is_empty() => Some((cid.to_string(), b.to_vec())),
+                    _ => None,
+                }
+            })
+            .collect();
+        Some(Parts { html: crate::derive::decode_jis(html).into_owned(), cids })
+    })
+}
+
+// ---------- Links and URLs ----------
+
+/// `href` when it is an `http:`, `https:` or `mailto:` URL (trimmed), else `None`.
+pub fn safe_link(href: &str) -> Option<String> {
+    let h = href.trim();
+    if h.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let lower = h.to_ascii_lowercase();
+    let ok = (lower.starts_with("http://") || lower.starts_with("https://")) && host_of(h).is_some() || lower.starts_with("mailto:") && h.len() > 7;
+    ok.then(|| h.to_string())
+}
+
+/// The host of an `http:`/`https:` URL: lowercase, without user info, port or trailing dot.
+/// `None` for other schemes and malformed URLs.
+pub fn host_of(url: &str) -> Option<String> {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    let hostport = authority.rsplit('@').next()?;
+    let host = if let Some(v6) = hostport.strip_prefix('[') {
+        format!("[{}]", v6.split(']').next()?)
+    } else {
+        hostport.split(':').next()?.to_string()
+    };
+    let host = host.trim_end_matches('.').to_string();
+    let valid = !host.is_empty()
+        && (host.starts_with('[') || host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_') && !host.starts_with('.') && !host.contains(".."));
+    valid.then_some(host)
+}
+
+/// Decodes standard base64, ignoring whitespace. `None` when malformed.
+pub fn base64(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    let mut pad = 0;
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => {
+                pad += 1;
+                continue;
+            }
+            c if c.is_ascii_whitespace() => continue,
+            _ => return None,
+        };
+        if pad > 0 {
+            return None;
+        }
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    (bits < 6 && pad <= 2).then_some(out)
+}
+
+/// What an `<img src>` points at.
+pub fn image_src(src: &str) -> ImageSrc {
+    let s = src.trim();
+    let lower = s.to_ascii_lowercase();
+    if let Some(cid) = lower.strip_prefix("cid:").map(|_| &s[4..]) {
+        let cid = percent_decode(cid);
+        let cid = cid.trim().trim_start_matches('<').trim_end_matches('>');
+        return if cid.is_empty() { ImageSrc::Unsupported } else { ImageSrc::Cid(cid.to_string()) };
+    }
+    if lower.starts_with("data:") {
+        let Some((head, data)) = s[5..].split_once(',') else { return ImageSrc::Unsupported };
+        let head = head.to_ascii_lowercase();
+        if !head.starts_with("image/") || !head.ends_with(";base64") || data.len() > DATA_LIMIT * 4 / 3 + 4 {
+            return ImageSrc::Unsupported;
+        }
+        return base64(data).filter(|b| !b.is_empty()).map_or(ImageSrc::Unsupported, ImageSrc::Data);
+    }
+    // Scheme-relative `//host/x.png` is fetched over HTTPS.
+    let url = if s.starts_with("//") { format!("https:{s}") } else { s.to_string() };
+    match host_of(&url) {
+        Some(host) if !url.chars().any(|c| c.is_control() || c == ' ') => ImageSrc::Remote { url, host },
+        _ => ImageSrc::Unsupported,
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16)
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ---------- Colours and CSS ----------
+
+/// A CSS colour: `#rgb`, `#rrggbb`, `rgb()`/`rgba()` or a basic name. `None` for
+/// `transparent`, fully transparent `rgba` and anything else.
+pub fn parse_color(s: &str) -> Option<Rgb> {
+    let s = s.trim().trim_end_matches("!important").trim().to_ascii_lowercase();
+    if let Some(h) = s.strip_prefix('#') {
+        let h: String = h.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        let d = |i: usize, n: usize| u8::from_str_radix(&h[i..i + n], 16).ok();
+        return match h.len() {
+            3 | 4 => Some([d(0, 1)? * 17, d(1, 1)? * 17, d(2, 1)? * 17]),
+            6 | 8 => Some([d(0, 2)?, d(2, 2)?, d(4, 2)?]),
+            _ => None,
+        };
+    }
+    if let Some(args) = s.strip_prefix("rgba(").or_else(|| s.strip_prefix("rgb(")) {
+        let args: Vec<&str> = args.trim_end_matches(')').split([',', ' ', '/']).filter(|a| !a.is_empty()).collect();
+        if args.len() < 3 {
+            return None;
+        }
+        if let Some(a) = args.get(3) {
+            let a: f32 = a.trim_end_matches('%').parse().ok()?;
+            if a <= 0.0 {
+                return None;
+            }
+        }
+        let c = |a: &str| -> Option<u8> {
+            Some(if let Some(p) = a.strip_suffix('%') { (p.parse::<f32>().ok()?.clamp(0.0, 100.0) * 2.55).round() as u8 } else { a.parse::<f32>().ok()?.clamp(0.0, 255.0).round() as u8 })
+        };
+        return Some([c(args[0])?, c(args[1])?, c(args[2])?]);
+    }
+    Some(match s.as_str() {
+        "black" => [0, 0, 0],
+        "white" => [255, 255, 255],
+        "red" => [255, 0, 0],
+        "green" => [0, 128, 0],
+        "blue" => [0, 0, 255],
+        "gray" | "grey" => [128, 128, 128],
+        "darkgray" | "darkgrey" => [169, 169, 169],
+        "lightgray" | "lightgrey" => [211, 211, 211],
+        "silver" => [192, 192, 192],
+        "navy" => [0, 0, 128],
+        "maroon" => [128, 0, 0],
+        "purple" => [128, 0, 128],
+        "teal" => [0, 128, 128],
+        "olive" => [128, 128, 0],
+        "orange" => [255, 165, 0],
+        "yellow" => [255, 255, 0],
+        "lime" => [0, 255, 0],
+        "aqua" | "cyan" => [0, 255, 255],
+        "fuchsia" | "magenta" => [255, 0, 255],
+        "darkred" => [139, 0, 0],
+        "darkblue" => [0, 0, 139],
+        "darkgreen" => [0, 100, 0],
+        "whitesmoke" => [245, 245, 245],
+        _ => return None,
+    })
+}
+
+fn luminance(c: Rgb) -> f32 {
+    let ch = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.039_28 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * ch(c[0]) + 0.7152 * ch(c[1]) + 0.0722 * ch(c[2])
+}
+
+/// The WCAG contrast ratio of two colours (1 to 21).
+pub fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Text colour `fg` on `bg`, swapped for black or white when it would be hard to read.
+pub fn readable(fg: Rgb, bg: Rgb) -> Rgb {
+    if contrast(fg, bg) >= 2.0 {
+        fg
+    } else if contrast([0, 0, 0], bg) >= contrast([255, 255, 255], bg) {
+        INK
+    } else {
+        [255, 255, 255]
+    }
+}
+
+/// `prop: value` pairs of an inline style, properties lowercased.
+fn declarations(style: &str) -> impl Iterator<Item = (String, String)> + '_ {
+    style.split(';').filter_map(|d| {
+        let (p, v) = d.split_once(':')?;
+        let v = v.trim();
+        let v = v.strip_suffix("!important").unwrap_or(v).trim();
+        Some((p.trim().to_ascii_lowercase(), v.to_string()))
+    })
+}
+
+/// A CSS length in CSS pixels: `12px`, `9pt`, `1.2em` (of `base`), `120%` (of `base`), or a
+/// bare number.
+fn length(v: &str, base: f32) -> Option<f32> {
+    let v = v.trim().to_ascii_lowercase();
+    let num = |s: &str| s.trim().parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0);
+    if let Some(n) = v.strip_suffix("px") {
+        num(n)
+    } else if let Some(n) = v.strip_suffix("pt") {
+        num(n).map(|n| n * 4.0 / 3.0)
+    } else if let Some(n) = v.strip_suffix("rem").or_else(|| v.strip_suffix("em")) {
+        num(n).map(|n| n * base)
+    } else if let Some(n) = v.strip_suffix('%') {
+        num(n).map(|n| n / 100.0 * base)
+    } else {
+        num(&v)
+    }
+}
+
+/// Content the user never sees: `hidden`, `display:none`, `visibility:hidden`, `mso-hide:all`
+/// and the zero-height `overflow:hidden` preheader trick.
+fn hidden(e: &scraper::node::Element) -> bool {
+    if e.attr("hidden").is_some() || e.attr("aria-hidden").is_some_and(|v| v.eq_ignore_ascii_case("true")) && e.name() != "img" {
+        return true;
+    }
+    let Some(style) = e.attr("style") else { return false };
+    let (mut zero, mut clip) = (false, false);
+    for (p, v) in declarations(style) {
+        let v = v.to_ascii_lowercase();
+        match p.as_str() {
+            "display" if v == "none" => return true,
+            "visibility" if v == "hidden" => return true,
+            "mso-hide" if v == "all" => return true,
+            "max-height" | "height" if length(&v, BASE_SIZE) == Some(0.0) => zero = true,
+            "overflow" if v == "hidden" => clip = true,
+            _ => {}
+        }
+    }
+    zero && clip
+}
+
+// ---------- Conversion ----------
+
+/// Elements dropped with everything inside them.
+const DROP: &[&str] = &[
+    "script", "style", "head", "title", "meta", "link", "base", "iframe", "frame", "frameset", "object", "embed", "applet", "form", "input",
+    "button", "select", "option", "optgroup", "textarea", "datalist", "template", "svg", "math", "canvas", "audio", "video", "source", "track",
+    "noscript", "map", "area", "param", "dialog", "portal",
+];
+
+/// Elements that start and end a paragraph.
+const BLOCKS: &[&str] = &[
+    "p", "div", "center", "section", "article", "header", "footer", "main", "nav", "aside", "address", "figure", "figcaption", "dl", "dt", "dd",
+    "details", "summary", "fieldset", "legend", "hgroup", "caption", "tr", "tbody", "thead", "tfoot", "td", "th", "li", "body", "html",
+];
+
+/// Inherited style while walking.
+#[derive(Clone)]
+struct Ctx {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    mono: bool,
+    color: Option<Rgb>,
+    /// The background the text sits on.
+    bg: Rgb,
+    /// Points.
+    size: f32,
+    link: Option<String>,
+    pre: bool,
+    align: Align,
+}
+
+impl Default for Ctx {
+    fn default() -> Self {
+        Ctx { bold: false, italic: false, underline: false, mono: false, color: None, bg: PAPER, size: BASE_SIZE, link: None, pre: false, align: Align::Start }
+    }
+}
+
+impl Ctx {
+    /// Applies an element's presentational attributes and inline style. Returns the
+    /// element's own background colour, if it sets one.
+    fn apply(&mut self, e: &scraper::node::Element) -> Option<Rgb> {
+        let mut bg = e.attr("bgcolor").and_then(parse_color);
+        if let Some(c) = e.attr("color").and_then(parse_color) {
+            self.color = Some(c);
+        }
+        if let Some(a) = e.attr("align") {
+            self.align = align(a).unwrap_or(self.align);
+        }
+        if e.name() == "font"
+            && let Some(sz) = e.attr("size").and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            self.size = [10.0, 13.0, 14.0, 18.0, 24.0, 32.0, 32.0][(sz.clamp(1, 7) - 1) as usize];
+        }
+        if let Some(style) = e.attr("style") {
+            for (p, v) in declarations(style) {
+                let lv = v.to_ascii_lowercase();
+                match p.as_str() {
+                    "color" => self.color = parse_color(&v).or(self.color),
+                    "background-color" => bg = parse_color(&v).or(bg),
+                    "background" => bg = v.split_whitespace().find_map(parse_color).or(bg),
+                    "font-weight" => self.bold = lv == "bold" || lv == "bolder" || lv.parse::<u32>().is_ok_and(|w| w >= 600),
+                    "font-style" => self.italic = lv == "italic" || lv == "oblique",
+                    "text-decoration" | "text-decoration-line" => self.underline = lv.contains("underline"),
+                    "font-family" => self.mono = ["monospace", "courier", "consolas", "menlo", "monaco"].iter().any(|m| lv.contains(m)),
+                    "font-size" => {
+                        if let Some(n) = length(&lv, self.size) {
+                            self.size = n.clamp(9.0, 32.0);
+                        }
+                    }
+                    "text-align" => self.align = align(&lv).unwrap_or(self.align),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(b) = bg {
+            self.bg = b;
+        }
+        bg
+    }
+
+    fn style(&self, start: usize, end: usize) -> Style {
+        let color = match (self.color, &self.link) {
+            (Some(c), _) => Some(readable(c, self.bg)),
+            (None, Some(_)) => Some(readable(LINK, self.bg)),
+            (None, None) if self.bg != PAPER => Some(readable(INK, self.bg)),
+            (None, None) => None,
+        };
+        Style {
+            start,
+            end,
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            mono: self.mono,
+            color,
+            bg: None,
+            size: ((self.size - BASE_SIZE).abs() > 0.01).then_some(self.size),
+        }
+    }
+}
+
+fn align(v: &str) -> Option<Align> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "center" | "middle" => Some(Align::Center),
+        "right" | "end" => Some(Align::End),
+        "left" | "start" | "justify" => Some(Align::Start),
+        _ => None,
+    }
+}
+
+/// Blocks being built, with the paragraph in progress.
+#[derive(Default)]
+struct Flow {
+    blocks: Vec<Block>,
+    para: Text,
+    /// The paragraph in progress has had text pushed (its align and kind are set).
+    started: bool,
+}
+
+fn plain_style(s: &Style) -> bool {
+    !s.bold && !s.italic && !s.underline && !s.mono && s.color.is_none() && s.bg.is_none() && s.size.is_none()
+}
+
+impl Flow {
+    fn begin(&mut self, ctx: &Ctx, kind: Kind) {
+        if !self.started {
+            self.started = true;
+            self.para.align = ctx.align;
+            self.para.kind = kind;
+        }
+    }
+
+    /// Appends `s` in `ctx`'s style; outside `pre`, whitespace collapses as in a browser.
+    fn text(&mut self, s: &str, ctx: &Ctx, kind: Kind) {
+        let mut add = String::new();
+        if ctx.pre {
+            add.push_str(s);
+        } else {
+            let mut last_space = self.para.text.is_empty() || self.para.text.ends_with([' ', '\n']);
+            for c in s.chars() {
+                // NBSP is kept: it is how mail spaces things out.
+                if c.is_whitespace() && c != '\u{a0}' {
+                    if !last_space {
+                        add.push(' ');
+                        last_space = true;
+                    }
+                } else {
+                    add.push(c);
+                    last_space = false;
+                }
+            }
+        }
+        if add.is_empty() {
+            return;
+        }
+        self.begin(ctx, kind);
+        let start = self.para.text.len();
+        self.para.text.push_str(&add);
+        let end = self.para.text.len();
+        let st = ctx.style(start, end);
+        if !plain_style(&st) {
+            match self.para.styles.last_mut() {
+                Some(l) if l.end == start && Style { start: l.start, end: l.end, ..st.clone() } == *l => l.end = end,
+                _ => self.para.styles.push(st),
+            }
+        }
+        if let Some(url) = &ctx.link {
+            match self.para.links.last_mut() {
+                Some(l) if l.end == start && &l.url == url => l.end = end,
+                _ => self.para.links.push(LinkRange { start, end, url: url.clone() }),
+            }
+        }
+    }
+
+    fn line_break(&mut self, ctx: &Ctx) {
+        self.begin(ctx, Kind::Para);
+        // A trailing space before the break is dropped.
+        if self.para.text.ends_with(' ') && !ctx.pre {
+            self.para.text.pop();
+            self.clip();
+        }
+        self.para.text.push('\n');
+    }
+
+    /// Clips styles and links to the text's length after trimming.
+    fn clip(&mut self) {
+        let n = self.para.text.len();
+        self.para.styles.retain_mut(|s| {
+            s.end = s.end.min(n);
+            s.start < s.end
+        });
+        self.para.links.retain_mut(|l| {
+            l.end = l.end.min(n);
+            l.start < l.end
+        });
+    }
+
+    /// Ends the paragraph in progress.
+    fn flush(&mut self) {
+        let mut p = std::mem::take(&mut self.para);
+        self.started = false;
+        if p.kind != Kind::Pre {
+            // Trailing spaces and breaks go; a leading break goes too.
+            while p.text.ends_with([' ', '\n']) {
+                p.text.pop();
+            }
+        } else {
+            while p.text.ends_with('\n') {
+                p.text.pop();
+            }
+        }
+        if p.text.trim_matches(|c: char| c.is_whitespace() || c == '\u{200c}' || c == '\u{feff}' || c == '\u{34f}').is_empty() {
+            return;
+        }
+        self.para = p;
+        self.clip();
+        let p = std::mem::take(&mut self.para);
+        self.blocks.push(Block::Text(p));
+    }
+
+    fn block(&mut self, b: Block) {
+        self.flush();
+        self.blocks.push(b);
+    }
+
+    fn finish(mut self) -> Vec<Block> {
+        self.flush();
+        self.blocks
+    }
+}
+
+type NodeRef<'a> = ego_tree::NodeRef<'a, Node>;
+
+/// Parses `html` (a whole document or a fragment) into blocks.
+pub fn parse(html: &str) -> Doc {
+    let dom = Html::parse_document(html);
+    let mut conv = Conv { images: 0 };
+    let mut flow = Flow::default();
+    conv.children(dom.tree.root(), &Ctx::default(), &mut flow, Kind::Para);
+    Doc { blocks: flow.finish() }
+}
+
+struct Conv {
+    /// Images seen so far, for [`Image::id`].
+    images: usize,
+}
+
+impl Conv {
+    fn children(&mut self, node: NodeRef, ctx: &Ctx, flow: &mut Flow, kind: Kind) {
+        for c in node.children() {
+            self.node(c, ctx, flow, kind);
+        }
+    }
+
+    fn blocks_of(&mut self, node: NodeRef, ctx: &Ctx) -> Vec<Block> {
+        let mut f = Flow::default();
+        self.children(node, ctx, &mut f, Kind::Para);
+        f.finish()
+    }
+
+    fn node(&mut self, node: NodeRef, ctx: &Ctx, flow: &mut Flow, kind: Kind) {
+        match node.value() {
+            Node::Text(t) => flow.text(t, ctx, kind),
+            Node::Element(e) => self.element(node, e, ctx, flow, kind),
+            _ => {}
+        }
+    }
+
+    fn element(&mut self, node: NodeRef, e: &scraper::node::Element, parent: &Ctx, flow: &mut Flow, kind: Kind) {
+        let name = e.name();
+        if DROP.contains(&name) || hidden(e) {
+            return;
+        }
+        let mut ctx = parent.clone();
+        let bg = ctx.apply(e);
+        match name {
+            "br" => flow.line_break(&ctx),
+            "hr" => flow.block(Block::Rule),
+            "img" => {
+                if let Some(img) = self.image(e, &ctx) {
+                    flow.block(Block::Image(img));
+                }
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let level = name.as_bytes()[1] - b'0';
+                flow.flush();
+                ctx.bold = true;
+                if e.attr("style").is_none_or(|s| !s.to_ascii_lowercase().contains("font-size")) {
+                    ctx.size = [24.0, 20.0, 17.0, 15.0, 14.0, 13.0][usize::from(level - 1)];
+                }
+                self.children(node, &ctx, flow, Kind::Heading(level));
+                flow.flush();
+            }
+            "pre" | "xmp" | "listing" | "plaintext" => {
+                flow.flush();
+                ctx.pre = true;
+                ctx.mono = true;
+                self.children(node, &ctx, flow, Kind::Pre);
+                flow.flush();
+            }
+            "blockquote" => {
+                let inner = self.blocks_of(node, &ctx);
+                if !inner.is_empty() {
+                    flow.block(Block::Quote(inner));
+                }
+            }
+            "ul" | "ol" | "menu" | "dir" => {
+                let ordered = name == "ol";
+                let start = e.attr("start").and_then(|s| s.trim().parse().ok()).unwrap_or(1);
+                let mut items: Vec<Vec<Block>> = Vec::new();
+                let mut loose = Flow::default();
+                for c in node.children() {
+                    match c.value() {
+                        Node::Element(ce) if ce.name() == "li" => {
+                            let stray = std::mem::take(&mut loose).finish();
+                            if !stray.is_empty() {
+                                items.push(stray);
+                            }
+                            if hidden(ce) {
+                                continue;
+                            }
+                            let mut ictx = ctx.clone();
+                            ictx.apply(ce);
+                            items.push(self.blocks_of(c, &ictx));
+                        }
+                        _ => self.node(c, &ctx, &mut loose, Kind::Para),
+                    }
+                }
+                let stray = loose.finish();
+                if !stray.is_empty() {
+                    items.push(stray);
+                }
+                if !items.is_empty() {
+                    flow.block(Block::List { ordered, start, items });
+                }
+            }
+            "table" => {
+                flow.flush();
+                for b in self.table(node, e, &ctx, bg) {
+                    flow.block(b);
+                }
+            }
+            "a" => {
+                ctx.link = e.attr("href").and_then(safe_link);
+                let own_style = e.attr("style").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                if ctx.link.is_some() {
+                    if !own_style.contains("text-decoration") {
+                        ctx.underline = true;
+                    }
+                    // A link takes the link colour unless it sets its own.
+                    if !own_style.contains("color") && e.attr("color").is_none() {
+                        ctx.color = None;
+                    }
+                }
+                self.children(node, &ctx, flow, kind);
+            }
+            "b" | "strong" => {
+                ctx.bold = true;
+                self.children(node, &ctx, flow, kind);
+            }
+            "i" | "em" | "cite" | "var" | "dfn" | "address" => {
+                ctx.italic = true;
+                self.children(node, &ctx, flow, kind);
+            }
+            "u" | "ins" => {
+                ctx.underline = true;
+                self.children(node, &ctx, flow, kind);
+            }
+            "code" | "tt" | "kbd" | "samp" => {
+                ctx.mono = true;
+                self.children(node, &ctx, flow, kind);
+            }
+            "small" => {
+                ctx.size = (ctx.size * 0.85).max(9.0);
+                self.children(node, &ctx, flow, kind);
+            }
+            "big" => {
+                ctx.size = (ctx.size * 1.2).min(32.0);
+                self.children(node, &ctx, flow, kind);
+            }
+            _ if BLOCKS.contains(&name) => {
+                flow.flush();
+                match bg.filter(|b| *b != parent.bg) {
+                    Some(b) => {
+                        let inner = self.blocks_of(node, &ctx);
+                        if !inner.is_empty() {
+                            flow.block(Block::Boxed { bg: b, blocks: inner });
+                        }
+                    }
+                    None => {
+                        self.children(node, &ctx, flow, Kind::Para);
+                        flow.flush();
+                    }
+                }
+            }
+            // Inline and unknown elements (`span`, `font`, `o:p`, …): their content.
+            _ => self.children(node, &ctx, flow, kind),
+        }
+    }
+
+    fn image(&mut self, e: &scraper::node::Element, ctx: &Ctx) -> Option<Image> {
+        let src = image_src(e.attr("src").unwrap_or(""));
+        let alt = e.attr("alt").unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+        if src == ImageSrc::Unsupported && alt.is_empty() {
+            return None;
+        }
+        let mut width = e.attr("width").and_then(|v| length(v, BASE_SIZE)).filter(|_| !e.attr("width").unwrap_or("").contains('%'));
+        let mut height = e.attr("height").and_then(|v| length(v, BASE_SIZE)).filter(|_| !e.attr("height").unwrap_or("").contains('%'));
+        if let Some(style) = e.attr("style") {
+            for (p, v) in declarations(style) {
+                match p.as_str() {
+                    "width" if !v.contains('%') => width = length(&v, BASE_SIZE).or(width),
+                    "height" if !v.contains('%') => height = length(&v, BASE_SIZE).or(height),
+                    _ => {}
+                }
+            }
+        }
+        let id = self.images;
+        self.images += 1;
+        Some(Image { id, src, alt, width: width.filter(|w| *w > 0.0), height: height.filter(|h| *h > 0.0), link: ctx.link.clone(), align: ctx.align })
+    }
+
+    /// A table: its rows of cells, or its cells' content when no row has two cells (a layout
+    /// table).
+    fn table(&mut self, node: NodeRef, e: &scraper::node::Element, ctx: &Ctx, bg: Option<Rgb>) -> Vec<Block> {
+        let border = e.attr("border").is_some_and(|b| b.trim().parse::<f32>().map_or(true, |n| n > 0.0));
+        let mut caption = Vec::new();
+        let mut trs = Vec::new();
+        for c in node.children() {
+            let Node::Element(ce) = c.value() else { continue };
+            if hidden(ce) {
+                continue;
+            }
+            match ce.name() {
+                "tr" => trs.push(c),
+                "thead" | "tbody" | "tfoot" => {
+                    trs.extend(c.children().filter(|r| matches!(r.value(), Node::Element(re) if re.name() == "tr" && !hidden(re))));
+                }
+                "caption" => caption = self.blocks_of(c, ctx),
+                _ => {}
+            }
+        }
+        let mut rows: Vec<Vec<Cell>> = Vec::new();
+        for tr in trs {
+            let Node::Element(tre) = tr.value() else { continue };
+            let mut rctx = ctx.clone();
+            let row_bg = rctx.apply(tre);
+            let mut cells = Vec::new();
+            for td in tr.children() {
+                let Node::Element(tde) = td.value() else { continue };
+                if !matches!(tde.name(), "td" | "th") || hidden(tde) {
+                    continue;
+                }
+                let mut cctx = rctx.clone();
+                let header = tde.name() == "th";
+                if header {
+                    cctx.bold = true;
+                }
+                let cell_bg = cctx.apply(tde).or(row_bg);
+                cells.push(Cell { blocks: self.blocks_of(td, &cctx), bg: cell_bg, header });
+            }
+            // Spacer cells (empty, no colour) only take room.
+            if cells.len() > 1 {
+                cells.retain(|c| !c.blocks.is_empty() || c.bg.is_some());
+            }
+            if !cells.is_empty() {
+                rows.push(cells);
+            }
+        }
+        let mut out = caption;
+        if rows.iter().any(|r| r.len() > 1) {
+            let t = Block::Table { rows, border };
+            out.push(match bg.filter(|b| *b != PAPER) {
+                Some(b) => Block::Boxed { bg: b, blocks: vec![t] },
+                None => t,
+            });
+            return out;
+        }
+        // A layout table: its cells, one after another.
+        let mut inner = Vec::new();
+        for cell in rows.into_iter().flatten() {
+            match cell.bg.filter(|b| Some(*b) != bg && *b != ctx.bg) {
+                Some(b) if !cell.blocks.is_empty() => inner.push(Block::Boxed { bg: b, blocks: cell.blocks }),
+                _ => inner.extend(cell.blocks),
+            }
+        }
+        match bg.filter(|b| *b != ctx.bg && *b != PAPER) {
+            Some(b) if !inner.is_empty() => out.push(Block::Boxed { bg: b, blocks: inner }),
+            _ => out.extend(inner),
+        }
+        out
+    }
+}

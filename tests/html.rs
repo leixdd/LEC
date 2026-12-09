@@ -1,0 +1,315 @@
+//! HTML mail → the reader's document model: formatting, links, lists, tables, sanitizing,
+//! images, and the trusted-host allowlist.
+
+use local_email_client::html::{self, Align, Block, Doc, ImageSrc, Kind, LinkRange, Style, Text};
+use local_email_client::remote;
+
+const HTML_ONLY: &[u8] = include_bytes!("fixtures/html_only.eml");
+const MULTIPART: &[u8] = include_bytes!("fixtures/multipart_alternative.eml");
+const PLAIN: &[u8] = include_bytes!("fixtures/plain.eml");
+
+fn texts(d: &Doc) -> Vec<&Text> {
+    fn walk<'a>(bs: &'a [Block], out: &mut Vec<&'a Text>) {
+        for b in bs {
+            match b {
+                Block::Text(t) => out.push(t),
+                Block::List { items, .. } => items.iter().for_each(|i| walk(i, out)),
+                Block::Quote(bs) | Block::Boxed { blocks: bs, .. } => walk(bs, out),
+                Block::Table { rows, .. } => rows.iter().flatten().for_each(|c| walk(&c.blocks, out)),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&d.blocks, &mut out);
+    out
+}
+
+/// The paragraph containing `needle`.
+fn para<'a>(d: &'a Doc, needle: &str) -> &'a Text {
+    texts(d).into_iter().find(|t| t.text.contains(needle)).unwrap_or_else(|| panic!("no paragraph with {needle:?} in {d:#?}"))
+}
+
+/// The style covering the first occurrence of `needle` in `t`.
+fn style_of<'a>(t: &'a Text, needle: &str) -> Option<&'a Style> {
+    let at = t.text.find(needle)?;
+    t.styles.iter().find(|s| s.start <= at && at + needle.len() <= s.end)
+}
+
+#[test]
+fn paragraphs_headings_and_inline_formatting() {
+    let d = html::parse("<h1>Big news</h1><p>Some <b>bold</b>, <i>italic</i>, <u>underlined</u> and <code>mono</code> text.</p><h3>Small</h3>");
+    let h = para(&d, "Big news");
+    assert_eq!(h.kind, Kind::Heading(1));
+    assert!(style_of(h, "Big news").is_some_and(|s| s.bold && s.size == Some(24.0)));
+    let p = para(&d, "Some bold");
+    assert_eq!(p.text, "Some bold, italic, underlined and mono text.");
+    assert_eq!(p.kind, Kind::Para);
+    assert!(style_of(p, "bold").unwrap().bold);
+    assert!(style_of(p, "italic").unwrap().italic);
+    assert!(style_of(p, "underlined").unwrap().underline);
+    assert!(style_of(p, "mono").unwrap().mono);
+    assert!(style_of(p, "Some").is_none(), "plain text has no span");
+    assert_eq!(para(&d, "Small").kind, Kind::Heading(3));
+}
+
+#[test]
+fn whitespace_collapses_breaks_split_lines_and_pre_keeps_layout() {
+    let d = html::parse("<p>  one\n   two\t three  </p><p>a<br>b<br/>  c</p><pre>  x = 1\n    y = 2</pre>");
+    assert_eq!(para(&d, "one").text, "one two three");
+    assert_eq!(para(&d, "a\n").text, "a\nb\nc");
+    let pre = para(&d, "x = 1");
+    assert_eq!(pre.kind, Kind::Pre);
+    assert_eq!(pre.text, "  x = 1\n    y = 2");
+    assert!(style_of(pre, "x = 1").unwrap().mono);
+}
+
+#[test]
+fn entities_decode_and_nbsp_is_kept() {
+    let d = html::parse("<p>Tom &amp; Jerry&nbsp;&nbsp;&lt;3 &copy;</p>");
+    assert_eq!(para(&d, "Tom").text, "Tom & Jerry\u{a0}\u{a0}<3 ©");
+}
+
+#[test]
+fn colours_from_style_and_font_and_contrast_is_kept_readable() {
+    let d = html::parse(r##"<p><span style="color:#cc0000">red</span> <font color="blue">blue</font> <span style="color: #fefefe">ghost</span></p>
+        <div style="background-color:#000000"><p>white on black <span style="color:#111">dark</span></p></div>"##);
+    let p = para(&d, "red");
+    assert_eq!(style_of(p, "red").unwrap().color, Some([0xCC, 0, 0]));
+    assert_eq!(style_of(p, "blue").unwrap().color, Some([0, 0, 255]));
+    // Near-white on the white paper would vanish: it becomes the default ink.
+    assert_eq!(style_of(p, "ghost").unwrap().color, Some(html::INK));
+    let boxed = d.blocks.iter().find_map(|b| if let Block::Boxed { bg, .. } = b { Some(*bg) } else { None });
+    assert_eq!(boxed, Some([0, 0, 0]));
+    let w = para(&d, "white on black");
+    assert_eq!(style_of(w, "white on black").unwrap().color, Some([255, 255, 255]), "default text on a dark box turns light");
+    assert_eq!(style_of(w, "dark").unwrap().color, Some([255, 255, 255]));
+}
+
+#[test]
+fn css_colour_forms_parse() {
+    assert_eq!(html::parse_color("#abc"), Some([0xAA, 0xBB, 0xCC]));
+    assert_eq!(html::parse_color("#A1B2C3"), Some([0xA1, 0xB2, 0xC3]));
+    assert_eq!(html::parse_color("rgb(1, 2, 3)"), Some([1, 2, 3]));
+    assert_eq!(html::parse_color("rgba(10,20,30,0.5)"), Some([10, 20, 30]));
+    assert_eq!(html::parse_color("rgba(10,20,30,0)"), None);
+    assert_eq!(html::parse_color("Navy !important"), Some([0, 0, 128]));
+    assert_eq!(html::parse_color("transparent"), None);
+    assert_eq!(html::parse_color("url(x)"), None);
+}
+
+#[test]
+fn safe_links_are_kept_and_unsafe_ones_left_as_text() {
+    let d = html::parse(
+        r##"<p><a href="https://example.com/a?b=1">site</a> <a href="mailto:me@example.com">mail</a> <a href="javascript:alert(1)">bad</a>
+        <a href=" JaVaScRiPt:alert(1)">bad2</a> <a href="data:text/html,x">bad3</a> <a href="/relative">rel</a> <a href="file:///etc/passwd">file</a></p>"##,
+    );
+    let p = para(&d, "site");
+    let urls: Vec<&str> = p.links.iter().map(|l| l.url.as_str()).collect();
+    assert_eq!(urls, ["https://example.com/a?b=1", "mailto:me@example.com"]);
+    let l = &p.links[0];
+    assert_eq!(&p.text[l.start..l.end], "site");
+    assert!(style_of(p, "site").unwrap().underline, "links are underlined");
+    assert_eq!(style_of(p, "site").unwrap().color, Some(html::LINK));
+    for t in ["bad", "bad2", "bad3", "rel", "file"] {
+        assert!(p.text.contains(t), "{t} text is kept");
+    }
+    assert!(style_of(p, "bad").is_none(), "an unsafe link is plain text");
+
+    assert_eq!(html::safe_link("HTTPS://Example.com").as_deref(), Some("HTTPS://Example.com"));
+    assert_eq!(html::safe_link("javascript:alert(1)"), None);
+    assert_eq!(html::safe_link("java\nscript:alert(1)"), None);
+    assert_eq!(html::safe_link("vbscript:x"), None);
+    assert_eq!(html::safe_link("https://"), None);
+    assert_eq!(html::safe_link("mailto:"), None);
+}
+
+#[test]
+fn a_link_spanning_styles_stays_one_link() {
+    let d = html::parse(r##"<p><a href="https://x.test/">Read <b>more</b> here</a></p>"##);
+    let p = para(&d, "Read");
+    assert_eq!(p.links, vec![LinkRange { start: 0, end: "Read more here".len(), url: "https://x.test/".into() }]);
+}
+
+#[test]
+fn lists_nest_and_keep_their_numbering() {
+    let d = html::parse("<ul><li>one</li><li>two<ol start=\"3\"><li>three</li><li>four</li></ol></li></ul>");
+    let Block::List { ordered: false, items, .. } = &d.blocks[0] else { panic!("{d:#?}") };
+    assert_eq!(items.len(), 2);
+    let Block::List { ordered: true, start: 3, items: inner } = &items[1][1] else { panic!("{:#?}", items[1]) };
+    assert_eq!(inner.len(), 2);
+    assert_eq!(d.plain(), "one\ntwo\nthree\nfour");
+}
+
+#[test]
+fn blockquotes_and_rules() {
+    let d = html::parse("<p>Hi</p><blockquote><p>quoted</p></blockquote><hr><p>after</p>");
+    assert!(matches!(&d.blocks[1], Block::Quote(q) if matches!(&q[0], Block::Text(t) if t.text == "quoted")));
+    assert_eq!(d.blocks[2], Block::Rule);
+}
+
+#[test]
+fn data_tables_keep_rows_and_cells() {
+    let d = html::parse(
+        r##"<table border="1"><thead><tr><th>Item</th><th>Qty</th></tr></thead>
+        <tbody><tr><td>Apples</td><td bgcolor="#ffeeee">3</td></tr><tr><td>Pears</td><td>5</td></tr></tbody></table>"##,
+    );
+    let Block::Table { rows, border } = &d.blocks[0] else { panic!("{d:#?}") };
+    assert!(border);
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].iter().all(|c| c.header));
+    let cell = |r: usize, c: usize| match &rows[r][c].blocks[0] {
+        Block::Text(t) => t.text.clone(),
+        b => panic!("{b:?}"),
+    };
+    assert_eq!([cell(0, 0), cell(0, 1), cell(1, 0), cell(1, 1), cell(2, 1)], ["Item", "Qty", "Apples", "3", "5"]);
+    assert_eq!(rows[1][1].bg, Some([0xFF, 0xEE, 0xEE]));
+    let th = match &rows[0][0].blocks[0] {
+        Block::Text(t) => t,
+        _ => unreachable!(),
+    };
+    assert!(style_of(th, "Item").unwrap().bold, "header cells are bold");
+}
+
+#[test]
+fn single_column_layout_tables_flatten() {
+    let d = html::parse(r##"<table width="600"><tr><td><table><tr><td><p>Hello</p></td></tr><tr><td><p>World</p></td></tr></table></td></tr></table>"##);
+    assert!(d.blocks.iter().all(|b| matches!(b, Block::Text(_))), "{d:#?}");
+    assert_eq!(d.plain(), "Hello\nWorld");
+}
+
+#[test]
+fn alignment_follows_attributes_and_styles() {
+    let d = html::parse(r##"<p align="center">mid</p><div style="text-align: right">end</div><p>start</p>"##);
+    assert_eq!(para(&d, "mid").align, Align::Center);
+    assert_eq!(para(&d, "end").align, Align::End);
+    assert_eq!(para(&d, "start").align, Align::Start);
+}
+
+#[test]
+fn scripts_styles_iframes_forms_and_hidden_content_are_dropped() {
+    let d = html::parse(
+        r##"<html><head><title>T</title><style>p{color:red}</style><script>alert("x")</script></head><body>
+        <div style="display:none">preheader</div><span style="display: none !important">hidden2</span><div hidden>hidden3</div>
+        <div style="max-height:0;overflow:hidden">hidden4</div>
+        <p>visible</p><script>document.write("evil")</script><noscript>noscript</noscript>
+        <iframe src="https://evil.test/"></iframe><form action="https://evil.test/"><input value="pw"><button>Send</button>form text</form>
+        <object data="x.swf">obj</object><embed src="x"><svg><text>svgtext</text></svg><template>tpl</template></body></html>"##,
+    );
+    assert_eq!(d.plain(), "visible");
+    assert!(d.images().is_empty());
+}
+
+#[test]
+fn raw_tags_never_reach_the_text() {
+    let d = html::parse("<p>a <unknown-tag>b</unknown-tag> <o:p>c</o:p> 1 &lt; 2 <div>d</div></p><<<>>");
+    let all = d.plain();
+    assert!(!all.contains("<unknown") && !all.contains("o:p") && !all.contains("</"), "{all:?}");
+    assert!(all.contains("a b c 1 < 2"), "{all:?}");
+}
+
+#[test]
+fn image_sources_are_classified() {
+    assert_eq!(html::image_src("cid:logo@example.com"), ImageSrc::Cid("logo@example.com".into()));
+    assert_eq!(html::image_src("CID:%3Cpart1%40x%3E"), ImageSrc::Cid("part1@x".into()));
+    assert_eq!(html::image_src("data:image/png;base64,iVBORw0K"), ImageSrc::Data(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A]));
+    assert_eq!(html::image_src("data:text/html;base64,PHNjcmlwdD4="), ImageSrc::Unsupported);
+    assert_eq!(html::image_src("data:image/png,raw"), ImageSrc::Unsupported);
+    assert_eq!(
+        html::image_src("https://Img.Example.com:8443/a.png"),
+        ImageSrc::Remote { url: "https://Img.Example.com:8443/a.png".into(), host: "img.example.com".into() }
+    );
+    assert_eq!(html::image_src("//cdn.example.net/x.gif"), ImageSrc::Remote { url: "https://cdn.example.net/x.gif".into(), host: "cdn.example.net".into() });
+    assert_eq!(html::image_src("images/logo.png"), ImageSrc::Unsupported);
+    assert_eq!(html::image_src("file:///etc/passwd"), ImageSrc::Unsupported);
+    assert_eq!(html::image_src("javascript:alert(1)"), ImageSrc::Unsupported);
+}
+
+#[test]
+fn hosts_come_from_http_urls_only() {
+    assert_eq!(html::host_of("https://user:pw@Mail.Example.COM.:443/x").as_deref(), Some("mail.example.com"));
+    assert_eq!(html::host_of("http://[2001:db8::1]:8080/x").as_deref(), Some("[2001:db8::1]"));
+    assert_eq!(html::host_of("http://a.test?x").as_deref(), Some("a.test"));
+    assert_eq!(html::host_of("ftp://a.test/x"), None);
+    assert_eq!(html::host_of("https:///x"), None);
+    assert_eq!(html::host_of("https://bad host/x"), None);
+}
+
+#[test]
+fn remote_images_are_detected_with_their_hosts_in_order() {
+    let d = html::parse(
+        r##"<p>Hi</p><img src="https://img.shop.test/a.png" alt="Logo" width="120" height="40">
+        <a href="https://shop.test/"><img src="http://track.test/p.gif" width="1" height="1"></a>
+        <img src="https://img.shop.test/b.png"><img src="cid:inline1"><img src="data:image/gif;base64,R0lGODlh">"##,
+    );
+    assert_eq!(d.remote_hosts(), ["img.shop.test", "track.test"]);
+    assert_eq!(d.cids(), ["inline1"]);
+    let imgs = d.images();
+    assert_eq!(imgs.len(), 5);
+    assert_eq!((imgs[0].alt.as_str(), imgs[0].width, imgs[0].height), ("Logo", Some(120.0), Some(40.0)));
+    assert_eq!(imgs[1].link.as_deref(), Some("https://shop.test/"));
+    let ids: Vec<usize> = imgs.iter().map(|i| i.id).collect();
+    assert_eq!(ids, [0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn base64_decodes_with_or_without_padding() {
+    assert_eq!(html::base64("aGVsbG8=").unwrap(), b"hello");
+    assert_eq!(html::base64("aGVs\r\nbG8").unwrap(), b"hello");
+    assert_eq!(html::base64("").unwrap(), b"");
+    assert!(html::base64("a$b=").is_none());
+    assert!(html::base64("aGVsbG8=x").is_none());
+}
+
+#[test]
+fn the_html_part_is_found_only_when_there_is_one() {
+    let p = html::extract(HTML_ONLY).expect("html part");
+    assert!(p.html.contains("<h1>Order shipped</h1>"));
+    let d = html::parse(&p.html);
+    assert_eq!(para(&d, "Order shipped").kind, Kind::Heading(1));
+    assert!(!d.plain().contains("tracker-9931") && !d.plain().contains("color: red"));
+    assert_eq!(para(&d, "Track your parcel").links[0].url, "https://example.com/track/4821");
+    assert!(html::extract(MULTIPART).is_some_and(|p| p.html.contains("HTML version")));
+    assert_eq!(html::extract(PLAIN), None, "a plain-text message has no HTML view");
+}
+
+#[test]
+fn cid_images_resolve_to_their_mime_parts() {
+    let raw = "From: a@example.com\r\nTo: b@example.com\r\nSubject: logo\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/related; boundary=\"R\"\r\n\r\n--R\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+<p>Hi</p><img src=\"cid:logo@x\" alt=\"Logo\">\r\n--R\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\n\
+Content-Transfer-Encoding: base64\r\nContent-Disposition: inline\r\n\r\niVBORw0KGgo=\r\n--R--\r\n";
+    let p = html::extract(raw.as_bytes()).expect("html part");
+    let d = html::parse(&p.html);
+    assert_eq!(d.cids(), ["logo@x"]);
+    assert_eq!(p.cid("logo@x"), Some(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A][..]));
+    assert_eq!(p.cid("<LOGO@X>"), p.cid("logo@x"), "case and angle brackets are ignored as a fallback");
+    assert_eq!(p.cid("other@x"), None);
+}
+
+#[test]
+fn the_trusted_host_list_persists_in_the_database() {
+    let dir = std::env::temp_dir().join(format!("lec-trusted-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("mail.db").to_string_lossy().into_owned();
+    {
+        let conn = local_email_client::db::open(&path).unwrap();
+        assert!(remote::load_trusted(&conn).unwrap().is_empty());
+        let mut list = Vec::new();
+        remote::add_host(&mut list, "img.shop.test");
+        remote::add_host(&mut list, "Cdn.Example.com");
+        remote::save_trusted(&conn, &list).unwrap();
+    }
+    // A new connection, as after a restart.
+    let conn = local_email_client::db::open(&path).unwrap();
+    let list = remote::load_trusted(&conn).unwrap();
+    assert_eq!(list, ["cdn.example.com", "img.shop.test"]);
+    assert!(remote::is_trusted("IMG.shop.test", &list));
+    assert!(!remote::is_trusted("shop.test", &list), "exact host only");
+    let mut list = list;
+    remote::remove_host(&mut list, "img.shop.test");
+    remote::save_trusted(&conn, &list).unwrap();
+    assert_eq!(remote::load_trusted(&conn).unwrap(), ["cdn.example.com"]);
+    drop(conn);
+    std::fs::remove_dir_all(&dir).ok();
+}

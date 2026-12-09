@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 #[macro_use]
 pub mod i18n;
 pub mod db;
+pub mod html;
+pub mod remote;
 mod derive;
 pub mod mcp;
 mod ui;
@@ -391,7 +393,7 @@ fn tcp_connect(host: &str, port: u16) -> Result<TcpStream, String> {
 }
 
 /// Starts TLS for `host` over `sock` (the handshake runs on first use).
-fn tls_wrap<S: Read + Write>(host: &str, sock: S) -> Result<rustls::StreamOwned<rustls::ClientConnection, S>, String> {
+pub(crate) fn tls_wrap<S: Read + Write>(host: &str, sock: S) -> Result<rustls::StreamOwned<rustls::ClientConnection, S>, String> {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
