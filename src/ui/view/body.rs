@@ -58,21 +58,47 @@ pub(super) fn blocked_banner(p: &Pal, hosts: &[&str]) -> El {
 }
 
 /// The HTML body on its paper card. Its text is one selection, as on a web page.
-pub(super) fn html_body(s: &State, hv: &HtmlView) -> El {
-    let r = Render { s, hv };
-    col().key("reader-html").role("document").w_full().padding(20.0).gap(10.0).radius(8.0).fill(rgb(html::PAPER))
+/// Past it the view draws no more of the body: a huge message (100,000 table rows) would
+/// stall the UI thread. The rest is in the plain-text view.
+pub(super) const MAX_DRAWN: usize = 5000;
+
+pub(super) fn html_body(s: &State, p: &Pal, hv: &HtmlView) -> El {
+    let r = Render { s, hv, drawn: std::cell::Cell::new(0) };
+    let mut paper = col().key("reader-html").role("document").w_full().padding(20.0).gap(10.0).radius(8.0).fill(rgb(html::PAPER))
         .selection_group(true)
-        .children(r.blocks(&hv.doc.blocks))
+        .children(r.blocks(&hv.doc.blocks));
+    if r.full() {
+        paper = paper.child(col().key("reader-html-truncated").role("status").w_full().gap(8.0).padding(12.0).radius(6.0).fill(rgb(SOFT))
+            .child(text(tr("This message is too long to show formatted in full. The rest is in the plain-text view.")).font(PARA).color(rgb(html::INK)).wrap())
+            .child(row().child(p.button("btn-html-truncated-plain", tr("Show plain text"), true).on_press(|s: &mut State| s.show_html = false))));
+    }
+    paper
 }
 
 struct Render<'a> {
     s: &'a State,
     hv: &'a HtmlView,
+    /// Blocks, list items, table rows and cells drawn so far.
+    drawn: std::cell::Cell<usize>,
 }
 
 impl Render<'_> {
+    /// Counts one more drawn piece; false once [`MAX_DRAWN`] is reached.
+    fn take(&self) -> bool {
+        let n = self.drawn.get();
+        if n >= MAX_DRAWN {
+            return false;
+        }
+        self.drawn.set(n + 1);
+        true
+    }
+
+    fn full(&self) -> bool {
+        self.drawn.get() >= MAX_DRAWN
+    }
+
     fn blocks(&self, blocks: &[Block]) -> Vec<El> {
-        blocks.iter().map(|b| self.block(b)).collect()
+        blocks.iter().map_while(|b| self.take().then(|| self.block(b))).collect()
     }
 
     fn stack(&self, blocks: &[Block]) -> El {
@@ -90,6 +116,9 @@ impl Render<'_> {
             Block::List { ordered, start, items } => {
                 let mut list = col().w_full().gap(4.0).role("list");
                 for (i, item) in items.iter().enumerate() {
+                    if !self.take() {
+                        break;
+                    }
                     let marker = if *ordered { format!("{}.", start + i as i64) } else { "•".into() };
                     list = list.child(row().w_full().gap(6.0).role("listitem").items_start()
                         .child(text(marker).font(PARA).color(rgb(html::INK)).w(if *ordered { 26.0 } else { 14.0 }).a11y_hidden())
@@ -104,8 +133,14 @@ impl Render<'_> {
                     table = table.border(1.0, rgb(LINE));
                 }
                 for cells in rows {
+                    if !self.take() {
+                        break;
+                    }
                     let mut r = row().w_full().role("row").items_stretch();
                     for c in cells {
+                        if !self.take() {
+                            break;
+                        }
                         let mut cell = self.stack(&c.blocks).grow(1.0).padding(6.0).role(if c.header { "columnheader" } else { "cell" });
                         if let Some(bg) = c.bg {
                             cell = cell.fill(rgb(bg));

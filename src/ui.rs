@@ -958,12 +958,19 @@ impl State {
     }
 
     /// Starts the conversion that waited for a free task, if its message is still open.
+    /// It starts even after [`HTML_TIMEOUT`] put the plain text up "for now": its result
+    /// still replaces it.
     fn start_waiting(&mut self) {
         let Some(id) = self.html_waiting.take() else { return };
-        let open = self.open.as_ref().map(|d| d.row.id) == Some(id);
-        if open && self.html_loading == Some(id) && !self.html_jobs.contains(&id) && !self.start_conversion(id) {
+        if self.waiting_should_start(id) && !self.start_conversion(id) {
             self.html_finished(id, None);
         }
+    }
+
+    /// Whether the waiting message `id` still needs converting: it is open, not shown
+    /// formatted yet, and not already converting.
+    fn waiting_should_start(&self, id: i64) -> bool {
+        self.open.as_ref().map(|d| d.row.id) == Some(id) && self.html_view().is_none() && !self.html_jobs.contains(&id) && !self.html_note.is_some_and(|(n, note)| n == id && note != HtmlNote::Slow)
     }
 
     /// A conversion of message `id` ended: shows it, or on failure (`None`) the plain text with
@@ -2388,6 +2395,28 @@ Content-ID: <logo@demo>\r\nContent-Transfer-Encoding: base64\r\nContent-Disposit
     }
 }
 
+/// An HTML message with a 20,000-row table: the reader draws the first part only.
+fn scene_html_mail_huge(s: &mut State) {
+    scene_empty(s);
+    let folder = std::env::temp_dir().join("lec-html-huge-scene");
+    let _ = std::fs::remove_dir_all(&folder);
+    let rows: String = (0..20_000).map(|i| format!("<tr><td>Item {i}</td><td>{i}</td></tr>")).collect();
+    let raw = format!("From: Report <report@example.com>\r\nTo: lei@example.net\r\nSubject: Big report\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<h1>Report</h1><table border=1>{rows}</table>", rfc822(unix_now() - 60));
+    let Some(conn) = &s.db else { return };
+    let res = (|| -> db::Result<()> {
+        let id = db::insert_account(conn, &demo_account("Lei", "lei@example.net", Protocol::Imap, "imap.example.net", folder.clone()))?;
+        let path = crate::save_eml(&folder, "huge-1", raw.as_bytes()).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        db::insert_message(conn, id, "huge-1", &path, raw.as_bytes())?;
+        db::refresh_stats(conn, id)
+    })();
+    s.report(res);
+    s.reload_accounts();
+    s.select(0);
+    if let Some(id) = s.rows.first().map(|r| r.id) {
+        s.open_message(id);
+    }
+}
+
 /// The HTML scene in its plain-text view.
 fn scene_html_mail_plain(s: &mut State) {
     scene_html_mail(s);
@@ -2567,6 +2596,7 @@ const SCENES: &[Scene] = &[
     ("legacy-charsets", scene_legacy_charsets),
     ("html-mail", scene_html_mail),
     ("html-mail-plain", scene_html_mail_plain),
+    ("html-mail-huge", scene_html_mail_huge),
     ("html-mail-trusted", scene_html_mail_trusted),
     ("settings-images", scene_settings_images),
     ("ja-html-mail", scene_ja_html_mail),
@@ -3200,6 +3230,32 @@ mod tests {
         assert!(convert_html("<p>ok</p>", false).is_some());
     }
 
+    /// A request that waited past HTML_TIMEOUT for a free slot (plain text shown "for now")
+    /// still converts when a slot frees, so it is upgraded to formatted.
+    #[test]
+    fn a_request_waiting_past_the_timeout_still_converts() {
+        let mut s = State::new(db::memory_location(), None);
+        scene_html_mail(&mut s);
+        let id = s.open.as_ref().unwrap().row.id;
+        s.html = None;
+        s.html_waiting = Some(id);
+        // What poll does after HTML_TIMEOUT.
+        s.html_loading = None;
+        s.html_note = Some((id, HtmlNote::Slow));
+        assert!(s.waiting_should_start(id), "still converted after the timeout");
+        // Once its result lands it replaces the plain text.
+        let doc = html::parse("<p>formatted</p>");
+        s.html_finished(id, Some((doc, None)));
+        assert!(s.html_view().is_some());
+        assert_eq!(s.html_note, None);
+        // Not again once shown, nor for a message no longer open, nor after a failure.
+        assert!(!s.waiting_should_start(id));
+        assert!(!s.waiting_should_start(id + 1));
+        s.html = None;
+        s.html_note = Some((id, HtmlNote::Failed));
+        assert!(!s.waiting_should_start(id));
+    }
+
     /// Reopening a message whose conversion is still running starts no second one, and past
     /// `HTML_JOBS` running conversions the newest request waits.
     #[test]
@@ -3214,6 +3270,7 @@ mod tests {
         assert_eq!(s.conversion_slot(id), Slot::Start);
         s.html_jobs = HashSet::from([-1, -2]);
         assert_eq!(s.conversion_slot(id), Slot::Wait, "at most HTML_JOBS run at once");
+        s.html = None;
         s.html_waiting = Some(id);
         s.html_loading = Some(id);
         // No handle in unit tests: a waiting conversion that cannot start falls back.

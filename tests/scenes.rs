@@ -356,3 +356,20 @@ fn html_mail_shows_formatted_with_the_blocked_images_banner() {
 fn settings_images_lists_trusted_domains() {
     check_in("settings-images", "settings-dialog", 1280, 800, &["btn-untrust-cdn.example.org", "btn-untrust-img.shop.example.com", "settings-nav-images"]);
 }
+
+/// A huge HTML message (20,000 table rows) draws only its first part, with a note and a
+/// Show plain text button, so drawing can't stall the UI.
+#[test]
+fn huge_html_mail_draws_a_capped_part_with_a_plain_text_action() {
+    let started = std::time::Instant::now();
+    let (tree, stderr) = render("html-mail-huge", 1280, 800);
+    assert!(!stderr.contains("0 pt tall"), "{stderr}");
+    assert!(find(&tree, "reader-html").is_some());
+    assert!(find(&tree, "reader-html-truncated").is_some(), "the note is shown");
+    let btn = find(&tree, "btn-html-truncated-plain").expect("the Show plain text action");
+    let actions: Vec<&str> = btn["actions"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    assert!(actions.contains(&"click"));
+    let text = tree.to_string();
+    assert!(text.contains("Item 10") && !text.contains("Item 19999"), "only the first part is drawn");
+    assert!(started.elapsed() < std::time::Duration::from_secs(120), "took {:?}", started.elapsed());
+}

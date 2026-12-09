@@ -505,7 +505,7 @@ fn reader(s: &State, p: &Pal) -> El {
             if !blocked.is_empty() {
                 content = content.child(body::blocked_banner(p, &blocked));
             }
-            content = content.child(body::html_body(s, hv));
+            content = content.child(body::html_body(s, p, hv));
         }
         None => {
             if let Some((_, note)) = s.html_note.filter(|(id, _)| *id == m.id) {

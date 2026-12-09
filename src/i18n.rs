@@ -546,6 +546,7 @@ pub const JA: &[(&str, &str)] = &[
     ("Always load images from {host}", "{host} の画像を常に読み込む"),
     ("Loading image…", "画像を読み込み中…"),
     ("Loading message…", "メッセージを読み込み中…"),
+    ("This message is too long to show formatted in full. The rest is in the plain-text view.", "このメッセージは長すぎるため、書式付きではすべてを表示できません。続きはテキスト表示でご覧ください。"),
     ("This message's HTML is too large to show formatted, so its plain text is shown.", "このメッセージの HTML は大きすぎて書式付きで表示できないため、テキストで表示しています。"),
     ("This message could not be shown formatted, so its plain text is shown.", "このメッセージを書式付きで表示できなかったため、テキストで表示しています。"),
     ("This message is taking long to show formatted, so its plain text is shown for now.", "このメッセージの書式付き表示に時間がかかっているため、ひとまずテキストで表示しています。"),

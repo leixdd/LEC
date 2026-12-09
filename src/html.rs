@@ -779,8 +779,18 @@ type NodeRef<'a> = ego_tree::NodeRef<'a, Node>;
 /// take over half a minute), so start tags past this depth, and their end tags, never reach it.
 pub const PARSE_DEPTH: usize = 256;
 /// Most unclosed formatting tags (`b`, `font`, `a`, …) passed on. html5ever re-opens every
-/// open formatting element in each new block, so many of them multiply the tree.
-pub const FORMAT_DEPTH: usize = 32;
+/// open formatting element in each new block, so many of them multiply the tree; the
+/// [`CREATE_BUDGET`] bounds that independently, so this only needs to stop the absurd.
+pub const FORMAT_DEPTH: usize = 256;
+/// Elements plus attributes the tree builder may create for a whole document (re-opened
+/// formatting elements included); past it the rest is dropped. Bounds memory whatever the
+/// HTML does.
+pub const CREATE_BUDGET: u64 = 2_000_000;
+/// Attributes kept per tag; the rest are dropped before the tree builder sees the tag.
+pub const MAX_ATTRS: usize = 1000;
+/// The tokenizer is fed this many bytes at a time, and the budgets are checked between
+/// chunks, so time spent inside the tokenizer (a tag with very many attributes) is bounded too.
+const CHUNK: usize = 4096;
 /// Most tokens (tags, text runs, comments) passed on to the tree builder.
 pub const MAX_TOKENS: usize = 500_000;
 /// Tree-builder steps (stack scans, node comparisons, elements created) one token may take
@@ -812,6 +822,8 @@ const FORMATTING: &[&str] = &["a", "b", "big", "code", "em", "font", "i", "nobr"
 struct CountingSink<S> {
     inner: S,
     work: Rc<Counter<u64>>,
+    /// Elements and their attributes created.
+    created: Rc<Counter<u64>>,
 }
 
 impl<S> CountingSink<S> {
@@ -843,6 +855,7 @@ impl<S: TreeSink> TreeSink for CountingSink<S> {
     }
     fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> S::Handle {
         self.step();
+        self.created.set(self.created.get() + 1 + attrs.len() as u64);
         self.inner.create_element(name, attrs, flags)
     }
     fn create_comment(&self, text: StrTendril) -> S::Handle {
@@ -920,11 +933,15 @@ struct Limiter<S> {
     inner: S,
     /// The tree builder's work so far, counted by [`CountingSink`].
     work: Rc<Counter<u64>>,
+    /// Elements and attributes created so far, counted by [`CountingSink`].
+    created: Rc<Counter<u64>>,
     started: std::time::Instant,
     /// Names of the start tags passed on and not yet closed, innermost last.
     open: RefCell<Vec<LocalName>>,
     /// Formatting start tags passed on and not yet ended by their own end tag.
-    formatting: RefCell<Vec<LocalName>>,
+    /// Formatting start tags passed on and not yet ended by their own end tag, with their
+    /// attributes (sorted), as html5ever's list of active formatting elements holds them.
+    formatting: RefCell<Vec<(LocalName, Vec<Attribute>)>>,
     /// Dropped start tags still awaiting their end tag, by name.
     dropped: RefCell<HashMap<LocalName, usize>>,
     /// The last measuring token cost at least [`DEEP_COST`].
@@ -939,6 +956,10 @@ struct Limiter<S> {
 }
 
 impl<S> Limiter<S> {
+    fn over_budget(&self) -> bool {
+        self.work.get() >= WORK_BUDGET || self.created.get() >= CREATE_BUDGET
+    }
+
     fn drop_tag(&self, name: &LocalName) {
         *self.dropped.borrow_mut().entry(name.clone()).or_insert(0) += 1;
         self.cut.set(self.cut.get() + 1);
@@ -948,12 +969,15 @@ impl<S> Limiter<S> {
 impl<S: TokenSink> TokenSink for Limiter<S> {
     type Handle = S::Handle;
 
-    fn process_token(&self, token: Token, line: u64) -> TokenSinkResult<S::Handle> {
+    fn process_token(&self, mut token: Token, line: u64) -> TokenSinkResult<S::Handle> {
+        if let Token::TagToken(tag) = &mut token {
+            tag.attrs.truncate(MAX_ATTRS);
+        }
         let eof = matches!(token, Token::EOFToken);
         if !eof && !self.stopped.get() {
             let n = self.tokens.get();
             let over_time = n.is_multiple_of(256) && self.started.elapsed() > TIME_BUDGET;
-            if n >= MAX_TOKENS || self.work.get() >= WORK_BUDGET || over_time {
+            if n >= MAX_TOKENS || self.over_budget() || over_time {
                 self.stopped.set(true);
             }
         }
@@ -982,7 +1006,16 @@ impl<S: TokenSink> TokenSink for Limiter<S> {
                     nested_start = true;
                     self.open.borrow_mut().push(name.clone());
                     if fmt {
-                        self.formatting.borrow_mut().push(name.clone());
+                        let mut attrs = tag.attrs.clone();
+                        attrs.sort();
+                        let mut f = self.formatting.borrow_mut();
+                        // html5ever's "Noah's Ark" rule keeps at most three identical entries
+                        // (same name and attributes), dropping the earliest.
+                        let same: Vec<usize> = f.iter().enumerate().filter(|(_, e)| e.0 == *name && e.1 == attrs).map(|(i, _)| i).collect();
+                        if same.len() >= 3 {
+                            f.remove(same[0]);
+                        }
+                        f.push((name.clone(), attrs));
                     }
                 }
                 TagKind::EndTag => {
@@ -996,7 +1029,7 @@ impl<S: TokenSink> TokenSink for Limiter<S> {
                         open.truncate(at);
                     }
                     let mut f = self.formatting.borrow_mut();
-                    if let Some(at) = f.iter().rposition(|x| x == name) {
+                    if let Some(at) = f.iter().rposition(|x| x.0 == *name) {
                         f.remove(at);
                     }
                 }
@@ -1046,10 +1079,12 @@ pub fn parse_dom(html: &str) -> (Html, Cuts) {
         end -= 1;
     }
     let work = Rc::new(Counter::new(0u64));
-    let sink = CountingSink { inner: HtmlTreeSink::new(Html::new_document()), work: work.clone() };
+    let created = Rc::new(Counter::new(0u64));
+    let sink = CountingSink { inner: HtmlTreeSink::new(Html::new_document()), work: work.clone(), created: created.clone() };
     let limiter = Limiter {
         inner: TreeBuilder::new(sink, TreeBuilderOpts::default()),
         work,
+        created,
         started: std::time::Instant::now(),
         open: RefCell::new(Vec::new()),
         formatting: RefCell::new(Vec::new()),
@@ -1062,8 +1097,24 @@ pub fn parse_dom(html: &str) -> (Html, Cuts) {
     };
     let tok = Tokenizer::new(limiter, TokenizerOpts::default());
     let input = BufferQueue::default();
-    input.push_back(StrTendril::from_slice(&html[..end]));
-    while !matches!(tok.feed(&input), TokenizerResult::Done) {}
+    // Fed in chunks, with the budgets checked in between: the Limiter only sees finished
+    // tokens, and the tokenizer can be slow inside one (a tag's attributes are compared with
+    // each other as they arrive).
+    let mut at = 0;
+    while at < end {
+        let mut next = (at + CHUNK).min(end);
+        while !html.is_char_boundary(next) {
+            next += 1;
+        }
+        input.push_back(StrTendril::from_slice(&html[at..next]));
+        while !matches!(tok.feed(&input), TokenizerResult::Done) {}
+        at = next;
+        let l = &tok.sink;
+        if l.stopped.get() || l.over_budget() || l.started.elapsed() > TIME_BUDGET {
+            l.stopped.set(true);
+            break;
+        }
+    }
     tok.end();
     let cuts = Cuts { tags: tok.sink.cut.get(), truncated: tok.sink.stopped.get() || end < html.len() };
     (tok.sink.inner.sink.finish(), cuts)

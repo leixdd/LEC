@@ -513,3 +513,64 @@ fn single_label_hosts_are_never_loaded_or_trusted() {
     assert!(!remote::is_trusted("example.com", &["com".to_string()]), "a stored single label trusts nothing");
     assert!(remote::add_host(&mut list, "[2001:db8::1]"), "IPv6 literals are not single-label names");
 }
+
+/// Formatting elements html5ever re-opens in every later block can't multiply the tree past
+/// the creation budget (before it, these made ~5 million nodes and ~850 MB).
+#[test]
+fn reopened_formatting_elements_are_bounded_by_the_creation_budget() {
+    let open = |attrs: usize| (0..32).map(|i| format!("<b id={i}{}>", (0..attrs).map(|a| format!(" a{a}=x")).collect::<String>())).collect::<String>();
+    let cases = [
+        ("32 b", format!("<p>{}</p>{}", open(0), "<p>x</p>".repeat(200_000))),
+        ("32 b with 100 attrs", format!("<p>{}</p>{}", open(100), "<p>x</p>".repeat(20_000))),
+        ("table trick", format!("{}{}", (0..1000).map(|i| format!("<b id={i}><table><td></b></table>")).collect::<String>(), "<p>x</p>".repeat(200_000))),
+    ];
+    for (name, html) in cases {
+        let started = std::time::Instant::now();
+        let (dom, cut) = html::parse_dom(&html);
+        let nodes = dom.tree.nodes().count() as u64;
+        assert!(nodes <= html::CREATE_BUDGET + 600_000, "{name}: {nodes} nodes");
+        assert!(cut.truncated, "{name}: the creation budget stops it");
+        let bound = if cfg!(debug_assertions) { 60 } else { 5 };
+        assert!(started.elapsed() < std::time::Duration::from_secs(bound), "{name}: took {:?}", started.elapsed());
+    }
+}
+
+/// One tag with as many attributes as fit in the 4 MB cap: the tokenizer compares each new
+/// attribute with the earlier ones, and feeding it in chunks lets the time budget stop it
+/// (it took 2.5 to 9.5 minutes in a release build before).
+#[test]
+fn a_tag_with_hundreds_of_thousands_of_attributes_is_bounded() {
+    for (name, attr) in [("short names", " a"), ("numbered", " x{}=1")] {
+        let mut html = String::from("<p>before</p><div");
+        let mut i = 0;
+        while html.len() < html::MAX_HTML - 64 {
+            html.push_str(&attr.replace("{}", &i.to_string()));
+            i += 1;
+        }
+        html.push_str(">after");
+        let started = std::time::Instant::now();
+        let (dom, cut) = html::parse_dom(&html);
+        let took = started.elapsed();
+        let bound = if cfg!(debug_assertions) { 60 } else { 10 };
+        assert!(took < std::time::Duration::from_secs(bound), "{name}: took {took:?}");
+        assert!(cut.truncated, "{name}: stopped by a budget");
+        assert!(dom.html().contains("before"), "{name}");
+    }
+    // A tag's attributes past MAX_ATTRS never reach the tree.
+    let html = format!("<div{}>x</div>", (0..3000).map(|i| format!(" a{i}=1")).collect::<String>());
+    let (dom, _) = html::parse_dom(&html);
+    let div = dom.tree.nodes().find_map(|n| n.value().as_element().filter(|e| e.name() == "div").map(|e| e.attrs().count())).unwrap();
+    assert_eq!(div, html::MAX_ATTRS);
+}
+
+/// Sloppy real-world mail (unclosed `font`, `b`, `i`, `li`) loses no formatting at
+/// realistic sizes: the tree is exactly what html5ever alone builds.
+#[test]
+fn sloppy_mail_keeps_all_its_formatting() {
+    for reps in [1usize, 5, 10, 30, 100, 200] {
+        let s = "<font face=Arial><p>Hello <b>there<p>new para <i>italic</font> text<li>item<li>item2 <a href=x>link</a>".repeat(reps);
+        let (dom, cut) = html::parse_dom(&s);
+        assert_eq!(cut, html::Cuts::default(), "reps={reps}");
+        assert_eq!(dom.html(), scraper::Html::parse_document(&s).html(), "reps={reps}");
+    }
+}
