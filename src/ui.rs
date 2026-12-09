@@ -2368,7 +2368,7 @@ const NEWSLETTER_HTML: &str = r##"<!DOCTYPE html><html><head><style>p { color: r
 
 /// An HTML newsletter with an inline logo and blocked remote images, opened.
 fn scene_html_mail(s: &mut State) {
-    html_mail_scene(s, NEWSLETTER_HTML);
+    html_mail_scene(s, NEWSLETTER_HTML, "lec-html-mail-scene");
 }
 
 /// A newsletter whose images come from a public suffix (`s3.amazonaws.com`, path-style
@@ -2380,13 +2380,14 @@ const SHARED_HOSTS_HTML: &str = r##"<!DOCTYPE html><html><body><h1>Your order ha
 </body></html>"##;
 
 fn scene_html_mail_shared(s: &mut State) {
-    html_mail_scene(s, SHARED_HOSTS_HTML);
+    html_mail_scene(s, SHARED_HOSTS_HTML, "lec-html-shared-scene");
 }
 
-/// Opens a newsletter with `html` as its body, plus the inline logo.
-fn html_mail_scene(s: &mut State, html: &str) {
+/// Opens a newsletter with `html` as its body, plus the inline logo, saved in the temp folder
+/// `dir` (one per scene: tests running in parallel must not delete each other's files).
+fn html_mail_scene(s: &mut State, html: &str, dir: &str) {
     scene_empty(s);
-    let folder = std::env::temp_dir().join("lec-html-mail-scene");
+    let folder = std::env::temp_dir().join(dir);
     let _ = std::fs::remove_dir_all(&folder);
     let now = unix_now();
     let raw = format!(
