@@ -2242,13 +2242,22 @@ fn rfc822(ts: i64) -> String {
 
 const CAEA_BODY: &str = "CAEA のお申し込み画面で、\nメールアドレスの確認を受け付けました。\n\n認証コード: 502150\n\nお申し込み画面にこのコードを\n入力してください。\n有効期限は10分です。\n\nお心当たりがない場合は、\nこのメールを破棄してください。\n\nYou asked to confirm your email\non the CAEA application page.\n\nVerification code: 502150\n\nEnter this code on the application page.\nIt is valid for 10 minutes.\n";
 
+/// The temp folder for a scene's demo .eml files, emptied first. The app uses one fixed folder
+/// per scene, so repeated runs don't pile up demo files. Unit tests run scenes in parallel in
+/// one process: each call gets its own folder, so no test deletes another's files mid-run.
+fn scene_folder(name: &str) -> PathBuf {
+    #[cfg(test)]
+    let name = format!("{name}-{}-{}", std::process::id(), crate::random_token());
+    let folder = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&folder);
+    folder
+}
+
 /// ~13 demo messages with real .eml files in a temp folder: two code mails, eight bounces
 /// and a few normal mails, so grouping, badges and the code and bounce cards can be checked.
 fn scene_redesign(s: &mut State) {
     scene_empty(s);
-    // One fixed folder, emptied first, so repeated runs don't pile up demo files.
-    let folder = std::env::temp_dir().join("lec-redesign-scene");
-    let _ = std::fs::remove_dir_all(&folder);
+    let folder = scene_folder("lec-redesign-scene");
     let now = unix_now();
     let plain = |id: &str, from: &str, subject: &str, ts: i64, body: &str| {
         format!("From: {from}\r\nTo: lei@example.net\r\nSubject: {subject}\r\nDate: {}\r\nMessage-ID: <{id}@demo>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}", rfc822(ts), body.replace('\n', "\r\n"))
@@ -2300,8 +2309,7 @@ fn scene_redesign(s: &mut State) {
 fn scene_legacy_charsets(s: &mut State) {
     use encoding_rs::{EUC_JP, Encoding, ISO_2022_JP, SHIFT_JIS};
     scene_empty(s);
-    let folder = std::env::temp_dir().join("lec-legacy-charsets-scene");
-    let _ = std::fs::remove_dir_all(&folder);
+    let folder = scene_folder("lec-legacy-charsets-scene");
     let now = unix_now();
     let enc = |e: &'static Encoding, t: &str| e.encode(t).0.into_owned();
     let word = |e: &'static Encoding, t: &str| {
@@ -2368,16 +2376,33 @@ const NEWSLETTER_HTML: &str = r##"<!DOCTYPE html><html><head><style>p { color: r
 
 /// An HTML newsletter with an inline logo and blocked remote images, opened.
 fn scene_html_mail(s: &mut State) {
+    html_mail_scene(s, NEWSLETTER_HTML, "lec-html-mail-scene");
+}
+
+/// A newsletter whose images come from a public suffix (`s3.amazonaws.com`, path-style
+/// buckets) and from a site under one (`user.github.io`): the banner offers Trust for the site
+/// only.
+const SHARED_HOSTS_HTML: &str = r##"<!DOCTYPE html><html><body><h1>Your order has shipped</h1>
+<img src="https://s3.amazonaws.com/shop-bucket/banner.png" alt="Autumn sale banner" width="600" height="200">
+<img src="https://user.github.io/logo.png" alt="Logo" width="120" height="40">
+</body></html>"##;
+
+fn scene_html_mail_shared(s: &mut State) {
+    html_mail_scene(s, SHARED_HOSTS_HTML, "lec-html-shared-scene");
+}
+
+/// Opens a newsletter with `html` as its body, plus the inline logo, saved in the scene folder
+/// `dir` (see [`scene_folder`]).
+fn html_mail_scene(s: &mut State, html: &str, dir: &str) {
     scene_empty(s);
-    let folder = std::env::temp_dir().join("lec-html-mail-scene");
-    let _ = std::fs::remove_dir_all(&folder);
+    let folder = scene_folder(dir);
     let now = unix_now();
     let raw = format!(
         "From: Tea Shop <orders@shop.example.com>\r\nTo: lei@example.net\r\nSubject: Your order has shipped\r\nDate: {}\r\nMessage-ID: <html-1@demo>\r\nMIME-Version: 1.0\r\n\
 Content-Type: multipart/related; boundary=\"R\"\r\n\r\n--R\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{}\r\n--R\r\nContent-Type: image/png\r\n\
 Content-ID: <logo@demo>\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: inline\r\n\r\n{LOGO_PNG}\r\n--R--\r\n",
         rfc822(now - 600),
-        NEWSLETTER_HTML.replace('\n', "\r\n")
+        html.replace('\n', "\r\n")
     );
     let Some(conn) = &s.db else { return };
     let res = (|| -> db::Result<()> {
@@ -2398,8 +2423,7 @@ Content-ID: <logo@demo>\r\nContent-Transfer-Encoding: base64\r\nContent-Disposit
 /// An HTML message with a 20,000-row table: the reader draws the first part only.
 fn scene_html_mail_huge(s: &mut State) {
     scene_empty(s);
-    let folder = std::env::temp_dir().join("lec-html-huge-scene");
-    let _ = std::fs::remove_dir_all(&folder);
+    let folder = scene_folder("lec-html-huge-scene");
     let rows: String = (0..20_000).map(|i| format!("<tr><td>Item {i}</td><td>{i}</td></tr>")).collect();
     let raw = format!("From: Report <report@example.com>\r\nTo: lei@example.net\r\nSubject: Big report\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<h1>Report</h1><table border=1>{rows}</table>", rfc822(unix_now() - 60));
     let Some(conn) = &s.db else { return };
@@ -2598,6 +2622,7 @@ const SCENES: &[Scene] = &[
     ("html-mail-plain", scene_html_mail_plain),
     ("html-mail-huge", scene_html_mail_huge),
     ("html-mail-trusted", scene_html_mail_trusted),
+    ("html-mail-shared", scene_html_mail_shared),
     ("settings-images", scene_settings_images),
     ("ja-html-mail", scene_ja_html_mail),
     ("compose", scene_compose),
@@ -3187,6 +3212,36 @@ mod tests {
         s.trust_host("example.net");
         assert!(s.blocked_hosts().is_empty(), "every host is a subdomain of a trusted one: no banner");
         assert_eq!(s.trusted, ["example.com", "example.net"]);
+    }
+
+    /// A public suffix (`s3.amazonaws.com`) stays blocked: trusting it does nothing, and one
+    /// stored in the database is dropped on load. A site under one (`user.github.io`) can be
+    /// trusted as usual, without trusting its siblings.
+    #[test]
+    fn public_suffix_hosts_stay_blocked_and_sites_under_them_can_be_trusted() {
+        let mut s = State::new(db::memory_location(), None);
+        scene_html_mail_shared(&mut s);
+        assert_eq!(s.blocked_hosts(), ["s3.amazonaws.com", "user.github.io"]);
+        s.trust_host("s3.amazonaws.com");
+        assert!(s.trusted.is_empty(), "a public suffix is never added");
+        assert_eq!(s.blocked_hosts(), ["s3.amazonaws.com", "user.github.io"]);
+        s.trust_host("user.github.io");
+        assert_eq!(s.trusted, ["user.github.io"]);
+        assert_eq!(s.blocked_hosts(), ["s3.amazonaws.com"]);
+        assert!(!remote::is_trusted("other.github.io", &s.trusted), "a sibling site is not trusted");
+
+        // Entries saved before this rule (or edited by hand) are dropped when the list is read.
+        let dir = std::env::temp_dir().join(format!("lec-html-suffix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mail.db").to_string_lossy().into_owned();
+        {
+            let s = State::new(file.clone(), None);
+            let stored = ["github.io", "co.uk", "s3.amazonaws.com", "example.co.uk"].map(String::from);
+            remote::save_trusted(s.db.as_ref().unwrap(), &stored).unwrap();
+        }
+        let again = State::new(file, None);
+        assert_eq!(again.trusted, ["example.co.uk"]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// HTML over the size cap is never parsed: the reader shows the plain text with a note.

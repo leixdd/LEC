@@ -40,7 +40,8 @@ fn open_link(_: &mut State, url: &str, tx: &mut Tx) {
 }
 
 /// The banner over an HTML body whose remote images were blocked: what happened, and a Trust
-/// button per host.
+/// button per host. A public suffix (`github.io`) is listed without one, with the reason: it can
+/// never be trusted (see [`remote`]).
 pub(super) fn blocked_banner(p: &Pal, hosts: &[&str]) -> El {
     let n = hosts.len();
     let mut card = col().key("images-banner").role("status").label(tr("Remote images blocked")).w_full().padding(14.0).gap(8.0).radius(10.0)
@@ -49,10 +50,14 @@ pub(super) fn blocked_banner(p: &Pal, hosts: &[&str]) -> El {
         .child(p.t(trf!(pl(n, "Images from {n} domain were not loaded, so the sender cannot tell you opened this message. Trust a domain to always load its images.", "Images from {n} domains were not loaded, so the sender cannot tell you opened this message. Trust a domain to always load its images."), n = n), SMALL).wrap());
     for host in hosts {
         let h = host.to_string();
-        card = card.child(row().key(format!("blocked-host-{host}")).w_full().gap(8.0).items_center()
-            .child(text(host.to_string()).font(BODY).color(p.text).grow(1.0).min_w(0.0).truncate())
-            .child(p.button(&format!("btn-trust-{host}"), tr("Trust"), false).label(trf!("Always load images from {host}", host = host))
-                .on_press(move |s: &mut State| s.trust_host(&h))));
+        let line = row().key(format!("blocked-host-{host}")).w_full().gap(8.0).items_center()
+            .child(text(host.to_string()).font(BODY).color(p.text).grow(1.0).min_w(0.0).truncate());
+        card = card.child(if remote::is_public_suffix(host) {
+            line.child(p.m(tr("Shared by many sites, can't be trusted"), SMALL).key(format!("blocked-shared-{host}")))
+        } else {
+            line.child(p.button(&format!("btn-trust-{host}"), tr("Trust"), false).label(trf!("Always load images from {host}", host = host))
+                .on_press(move |s: &mut State| s.trust_host(&h)))
+        });
     }
     card
 }

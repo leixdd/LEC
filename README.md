@@ -1,6 +1,6 @@
 # Local Email Client
 
-A small desktop app for macOS and Arch Linux that downloads mail from POP3 and IMAP accounts and saves each message as a `.eml` file. It also sends plain-text mail over SMTP (Compose, or `n`) and keeps a Sent folder: a copy of each message it sends, plus the server's Sent mailbox for IMAP accounts. HTML mail is shown formatted (a button switches to its plain-text version), with images sent inside the message; remote images stay blocked until you trust their domain from the banner above the message; a trusted domain also covers its subdomains (Settings › Images lists and removes trusted domains). It has no attachments, HTML composing, reply or forward.
+A small desktop app for macOS and Arch Linux that downloads mail from POP3 and IMAP accounts and saves each message as a `.eml` file. It also sends plain-text mail over SMTP (Compose, or `n`) and keeps a Sent folder: a copy of each message it sends, plus the server's Sent mailbox for IMAP accounts. HTML mail is shown formatted (a button switches to its plain-text version), with images sent inside the message; remote images stay blocked until you trust their domain from the banner above the message; a trusted domain also covers its subdomains, but a domain shared by many sites (any public suffix, such as `co.uk` or `github.io`) can't be trusted: trust the site itself, such as `example.co.uk` or `user.github.io` (Settings › Images lists and removes trusted domains). It has no attachments, HTML composing, reply or forward.
 
 ## Build (macOS)
 

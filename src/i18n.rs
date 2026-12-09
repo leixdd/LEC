@@ -544,6 +544,7 @@ pub const JA: &[(&str, &str)] = &[
     ("Images from {n} domains were not loaded, so the sender cannot tell you opened this message. Trust a domain to always load its images.", "{n} 件のドメインの画像を読み込んでいません。そのため、送信者はこのメッセージが開かれたことを知ることができません。ドメインを信頼すると、その画像を常に読み込みます。"),
     ("Trust", "信頼する"),
     ("Always load images from {host}", "{host} の画像を常に読み込む"),
+    ("Shared by many sites, can't be trusted", "多くのサイトで共有されているため信頼できません"),
     ("Loading image…", "画像を読み込み中…"),
     ("Loading message…", "メッセージを読み込み中…"),
     ("This message is too long to show formatted in full. The rest is in the plain-text view.", "このメッセージは長すぎるため、書式付きではすべてを表示できません。続きはテキスト表示でご覧ください。"),
@@ -559,6 +560,7 @@ pub const JA: &[(&str, &str)] = &[
     ("Remove", "削除"),
     ("Stop loading images from {host}", "{host} の画像の読み込みを停止"),
     ("A trusted domain covers its subdomains: trusting example.com also loads images from cdn.example.com, but not from notexample.com.", "信頼したドメインにはサブドメインも含まれます。example.com を信頼すると cdn.example.com の画像も読み込みますが、notexample.com は含まれません。"),
+    ("Domains shared by many sites, like co.uk or github.io, can't be trusted: trust the site itself, like example.co.uk or user.github.io.", "co.uk や github.io のように多くのサイトで共有されているドメインは信頼できません。example.co.uk や user.github.io のように、サイト自体を信頼してください。"),
     // MCP tool errors
     ("MCP access is disabled. Turn it on in the app: Settings › MCP.", "MCP アクセスは無効です。アプリの「設定 › MCP」で有効にしてください。"),
     ("Account {id} is not enabled for MCP (Settings › MCP).", "アカウント {id} は MCP で有効になっていません（設定 › MCP）。"),

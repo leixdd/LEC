@@ -6,9 +6,17 @@ use std::process::Command;
 
 use serde_json::Value;
 
+/// A fresh temp folder for one render. Tests run in parallel and may render the same scene at
+/// the same size: a per-call counter keeps them from sharing (and deleting) each other's files.
+fn render_dir(kind: &str, scene: &str, w: u32, h: u32) -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("lec-scene-{kind}-{scene}-{w}x{h}-{}-{n}", std::process::id()))
+}
+
 /// Renders `scene` at `w`×`h` and returns the tree and stderr.
 fn render(scene: &str, w: u32, h: u32) -> (Value, String) {
-    let dir = std::env::temp_dir().join(format!("lec-scene-layout-{scene}-{w}x{h}-{}", std::process::id()));
+    let dir = render_dir("layout", scene, w, h);
     std::fs::create_dir_all(&dir).unwrap();
     let tree = dir.join("tree.json");
     let out = Command::new(env!("CARGO_BIN_EXE_local-email-client"))
@@ -204,7 +212,7 @@ fn add_dialog_long_error_is_capped_and_in_view() {
 /// Renders `scene` at `w`×`h` to a screenshot and a tree; returns the tree, the RGBA pixels,
 /// the image width in pixels and the scale (pixels per point).
 fn snap(scene: &str, w: u32, h: u32) -> (Value, Vec<u8>, usize, f64) {
-    let dir = std::env::temp_dir().join(format!("lec-scene-snap-{scene}-{w}x{h}-{}", std::process::id()));
+    let dir = render_dir("snap", scene, w, h);
     std::fs::create_dir_all(&dir).unwrap();
     let (tree, png_path) = (dir.join("tree.json"), dir.join("snap.png"));
     let out = Command::new(env!("CARGO_BIN_EXE_local-email-client"))
@@ -351,10 +359,38 @@ fn html_mail_shows_formatted_with_the_blocked_images_banner() {
     assert_eq!(name_states(&tree, "images-banner").0, "外部画像をブロックしました");
 }
 
+/// A public suffix in the banner is listed with the reason it can't be trusted and no Trust
+/// button; a site under one keeps its button.
+#[test]
+fn public_suffix_hosts_are_listed_without_a_trust_button() {
+    let (tree, stderr) = render("html-mail-shared", 1280, 800);
+    assert!(!stderr.contains("0 pt tall"), "a scroll viewport collapsed:\n{stderr}");
+    let win = [0.0, 0.0, 1280.0, 800.0];
+    assert!(find(&tree, "blocked-host-s3.amazonaws.com").is_some(), "the suffix host is listed as blocked");
+    assert!(find(&tree, "btn-trust-s3.amazonaws.com").is_none(), "no Trust button for a public suffix");
+    let why = find(&tree, "blocked-shared-s3.amazonaws.com").expect("the reason it can't be trusted");
+    assert!(why.to_string().contains("Shared by many sites, can't be trusted"), "{why}");
+    let r = rect(why);
+    assert!(r[2] > 0.0 && inside(r, win), "reason {r:?} is not in the window");
+    let n = find(&tree, "btn-trust-user.github.io").expect("a Trust button for user.github.io");
+    let actions: Vec<&str> = n["actions"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    assert!(actions.contains(&"click"), "user.github.io's Trust button cannot be pressed: {actions:?}");
+    assert!(find(&tree, "blocked-shared-user.github.io").is_none());
+}
+
 /// Settings › Images lists the trusted domains, each with a Remove button inside the dialog.
 #[test]
 fn settings_images_lists_trusted_domains() {
     check_in("settings-images", "settings-dialog", 1280, 800, &["btn-untrust-cdn.example.org", "btn-untrust-img.shop.example.com", "settings-nav-images"]);
+}
+
+/// Settings › Images says that a domain shared by many sites can't be trusted, and what to
+/// trust instead.
+#[test]
+fn settings_images_explains_that_shared_domains_cannot_be_trusted() {
+    let (tree, stderr) = render("settings-images", 1280, 800);
+    assert!(!stderr.contains("0 pt tall"), "{stderr}");
+    assert!(tree.to_string().contains("Domains shared by many sites, like co.uk or github.io, can't be trusted"), "the note is shown");
 }
 
 /// A huge HTML message (20,000 table rows) draws only its first part, with a note and a

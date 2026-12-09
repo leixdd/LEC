@@ -26,6 +26,11 @@ ego-tree = "0.11"
 # html5ever's tokenizer and tree builder, driven directly so a TokenSink can cap nesting before
 # the tree builder sees a tag (same version scraper uses).
 html5ever = "0.40"
+# The Public Suffix List (ICANN and private sections), compiled into code: no runtime parsing,
+# no network fetch. Remote-image trust refuses public suffixes (co.uk, github.io) with it. The
+# crate is republished whenever the upstream list changes; refresh with `cargo update -p psl`.
+# Licence: the crate's code is MIT/Apache-2.0; the list data it embeds is MPL-2.0.
+psl = "2.1.276"
 
 [dev-dependencies]
 # Decodes `--snap` screenshots in tests/scenes.rs (already in the lock file via rune).

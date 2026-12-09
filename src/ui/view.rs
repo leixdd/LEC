@@ -919,6 +919,7 @@ fn images_page(s: &State, p: &Pal) -> El {
                 .on_press(move |s: &mut State| s.untrust_host(&h))));
     }
     page.child(p.m(tr("A trusted domain covers its subdomains: trusting example.com also loads images from cdn.example.com, but not from notexample.com."), SMALL).wrap())
+        .child(p.m(tr("Domains shared by many sites, like co.uk or github.io, can't be trusted: trust the site itself, like example.co.uk or user.github.io."), SMALL).wrap())
 }
 
 /// A checkbox row: a box with a tick, then the label.
