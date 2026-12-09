@@ -305,7 +305,8 @@ fn the_trusted_host_list_persists_in_the_database() {
     let list = remote::load_trusted(&conn).unwrap();
     assert_eq!(list, ["cdn.example.com", "img.shop.test"]);
     assert!(remote::is_trusted("IMG.shop.test", &list));
-    assert!(!remote::is_trusted("shop.test", &list), "exact host only");
+    assert!(!remote::is_trusted("shop.test", &list), "a parent of a trusted host is not trusted");
+    assert!(remote::is_trusted("eu.img.shop.test", &list), "a subdomain of a trusted host is trusted");
     let mut list = list;
     remote::remove_host(&mut list, "img.shop.test");
     remote::save_trusted(&conn, &list).unwrap();
@@ -332,4 +333,79 @@ fn the_plain_text_version_keeps_breaks_and_drops_hidden_content() {
 fn html_only_mail_has_no_text_part_and_multipart_alternative_has_one() {
     assert!(!html::extract(HTML_ONLY).unwrap().has_text);
     assert!(html::extract(MULTIPART).unwrap().has_text);
+}
+
+#[test]
+fn invalid_or_empty_hosts_are_unsupported() {
+    for src in ["https://[", "https://[]/x.png", "https://[zz]/x.png", "http://@/", "https://", "//", "https://:443/x"] {
+        assert_eq!(html::image_src(src), ImageSrc::Unsupported, "{src}");
+        assert_eq!(html::host_of(&src.replacen("//", "https://", usize::from(src == "//"))), None, "{src}");
+    }
+    let d = html::parse(r#"<img src="https://[" alt="x"><img src="http://@/">"#);
+    assert!(d.remote_hosts().is_empty(), "no empty host reaches the banner");
+}
+
+/// Deepest nesting of blocks (lists, quotes, tables, boxes), walked without recursion.
+fn block_depth(d: &Doc) -> usize {
+    let mut max = 0;
+    let mut stack: Vec<(&Block, usize)> = d.blocks.iter().map(|b| (b, 1)).collect();
+    while let Some((b, depth)) = stack.pop() {
+        max = max.max(depth);
+        let kids: Vec<&Block> = match b {
+            Block::List { items, .. } => items.iter().flatten().collect(),
+            Block::Quote(bs) | Block::Boxed { blocks: bs, .. } => bs.iter().collect(),
+            Block::Table { rows, .. } => rows.iter().flatten().flat_map(|c| c.blocks.iter()).collect(),
+            _ => Vec::new(),
+        };
+        stack.extend(kids.into_iter().map(|k| (k, depth + 1)));
+    }
+    max
+}
+
+/// ~100,000 nested tags of each kind neither overflow the stack nor build blocks deeper than
+/// `MAX_DEPTH` (the view recurses per block). It runs on a thread with a 1 MB stack, half a
+/// test thread's default, so a recursion per tag would overflow here even in a release build.
+#[test]
+fn deeply_nested_html_is_bounded_and_keeps_its_text() {
+    let cases: [(&str, &str); 6] = [
+        ("div", "<div>"),
+        ("span", "<span>"),
+        ("blockquote", "<blockquote>"),
+        ("ul-li", "<ul><li>"),
+        ("table", "<table><tr><td>"),
+        ("bold", "<b>"),
+    ];
+    for (name, open) in cases {
+        let html = format!("<p>top</p>{}deep text", open.repeat(100_000));
+        let (text, depth, plain) = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let d = html::parse(&html);
+                let depth = block_depth(&d);
+                let plain = d.to_text();
+                let all = d.plain();
+                let _ = d.images();
+                (all, depth, plain)
+            })
+            .unwrap()
+            .join()
+            .unwrap_or_else(|_| panic!("{name}: the conversion overflowed the stack or panicked"));
+        assert!(depth <= html::MAX_DEPTH + 1, "{name}: blocks nest {depth} deep");
+        assert!(text.contains("top") && text.contains("deep text"), "{name}: text lost: {:?}", &text[..text.len().min(80)]);
+        assert!(plain.contains("deep text"), "{name}");
+    }
+}
+
+#[test]
+fn nesting_is_limited_before_parsing_without_touching_normal_mail() {
+    let normal = r##"<html><body><table><tr><td><div><p>Hi <b>there</b></p><ul><li>a<li>b</ul></div></td></tr></table><script>if (a<b) {}</script><!-- <div> --></body></html>"##;
+    assert!(matches!(html::limit_nesting(normal), std::borrow::Cow::Borrowed(_)), "shallow mail is unchanged");
+    let deep = format!("{}x{}", "<div>".repeat(1000), "</div>".repeat(1000));
+    let cut = html::limit_nesting(&deep);
+    assert_eq!(cut.matches("<div>").count(), html::PARSE_DEPTH);
+    assert_eq!(cut.matches("</div>").count(), html::PARSE_DEPTH);
+    assert!(cut.contains('x'));
+    // Tags inside script and comments are not counted.
+    let raw = format!("<script>{}</script><!--{}-->ok", "<div>".repeat(1000), "<div>".repeat(1000));
+    assert!(matches!(html::limit_nesting(&raw), std::borrow::Cow::Borrowed(_)));
 }

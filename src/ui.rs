@@ -2991,6 +2991,19 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Trusting parent domains clears the banner for images on their subdomains.
+    #[test]
+    fn subdomains_of_trusted_domains_show_no_banner() {
+        let mut s = State::new(db::memory_location(), None);
+        scene_html_mail(&mut s);
+        assert_eq!(s.blocked_hosts(), ["img.shop.example.com", "track.example.net"]);
+        s.trust_host("example.com");
+        assert_eq!(s.blocked_hosts(), ["track.example.net"], "img.shop.example.com is a subdomain of example.com");
+        s.trust_host("example.net");
+        assert!(s.blocked_hosts().is_empty(), "every host is a subdomain of a trusted one: no banner");
+        assert_eq!(s.trusted, ["example.com", "example.net"]);
+    }
+
     #[test]
     fn html_only_mail_reads_as_plain_text_from_its_html() {
         let mut s = State::new(db::memory_location(), None);

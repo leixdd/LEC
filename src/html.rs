@@ -303,7 +303,11 @@ pub fn host_of(url: &str) -> Option<String> {
     let authority = rest.split(['/', '?', '#', '\\']).next()?;
     let hostport = authority.rsplit('@').next()?;
     let host = if let Some(v6) = hostport.strip_prefix('[') {
-        format!("[{}]", v6.split(']').next()?)
+        let (inner, _) = v6.split_once(']')?;
+        if !inner.contains(':') || !inner.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') {
+            return None;
+        }
+        format!("[{inner}]")
     } else {
         hostport.split(':').next()?.to_string()
     };
@@ -757,18 +761,134 @@ impl Flow {
 
 type NodeRef<'a> = ego_tree::NodeRef<'a, Node>;
 
+/// Deepest tag nesting handed to the HTML parser. html5ever checks the open-element stack on
+/// most start tags, so its time grows with nesting depth × tags: 100,000 nested `<div>`s take
+/// over half a minute. Start tags past this depth (and their end tags) are removed first.
+pub const PARSE_DEPTH: usize = 256;
+
+/// Elements that never nest: void elements, and ones a sibling start tag closes implicitly.
+const FLAT: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr", "p", "li", "dt", "dd", "td",
+    "th", "tr", "option", "optgroup", "thead", "tbody", "tfoot", "rt", "rp",
+];
+
+/// `html` with start tags past [`PARSE_DEPTH`] of estimated nesting removed, with their end
+/// tags. Shallow mail (all real mail) comes back borrowed and unchanged. Comments and the raw
+/// text of `script`, `style`, `textarea`, `title` and `xmp` are skipped over, not counted.
+pub fn limit_nesting(html: &str) -> std::borrow::Cow<'_, str> {
+    let b = html.as_bytes();
+    let mut depth = 0usize;
+    // Byte ranges of the tags to remove.
+    let mut cut: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while let Some(off) = b[i..].iter().position(|&c| c == b'<') {
+        let start = i + off;
+        if b[start..].starts_with(b"<!--") {
+            i = html[start + 4..].find("-->").map_or(b.len(), |e| start + 4 + e + 3);
+            continue;
+        }
+        let close = b.get(start + 1) == Some(&b'/');
+        let name_at = start + 1 + usize::from(close);
+        let name_len = b[name_at.min(b.len())..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'-' || **c == b':').count();
+        if name_len == 0 || !b[name_at].is_ascii_alphabetic() {
+            i = start + 1;
+            continue;
+        }
+        // The tag's end: the first `>` outside a quoted attribute value.
+        let mut j = name_at + name_len;
+        let mut quote = None;
+        while j < b.len() {
+            match (quote, b[j]) {
+                (None, b'"' | b'\'') => quote = Some(b[j]),
+                (Some(q), c) if c == q => quote = None,
+                (None, b'>') => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        let end = (j + 1).min(b.len());
+        let name = html[name_at..name_at + name_len].to_ascii_lowercase();
+        let self_closing = b[j - 1] == b'/';
+        i = end;
+        if FLAT.contains(&name.as_str()) || self_closing && !close {
+            continue;
+        }
+        if close {
+            if depth > PARSE_DEPTH {
+                cut.push((start, end));
+            }
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        depth += 1;
+        if depth > PARSE_DEPTH {
+            cut.push((start, end));
+        }
+        if matches!(name.as_str(), "script" | "style" | "textarea" | "title" | "xmp") {
+            let closing = format!("</{name}");
+            // Case-insensitive search, without copying the rest of the document.
+            let needle = closing.as_bytes();
+            i = b[i..].windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle)).map_or(b.len(), |e| i + e);
+        }
+    }
+    if cut.is_empty() {
+        return std::borrow::Cow::Borrowed(html);
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut at = 0;
+    for (s, e) in cut {
+        out.push_str(&html[at..s]);
+        at = e;
+    }
+    out.push_str(&html[at..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// Parses `html` (a whole document or a fragment) into blocks.
 pub fn parse(html: &str) -> Doc {
-    let dom = Html::parse_document(html);
-    let mut conv = Conv { images: 0 };
+    let dom = Html::parse_document(&limit_nesting(html));
+    let mut conv = Conv { images: 0, depth: 0 };
     let mut flow = Flow::default();
     conv.children(dom.tree.root(), &Ctx::default(), &mut flow, Kind::Para);
     Doc { blocks: flow.finish() }
 }
 
+/// Deepest element nesting converted into structure. Below it, the text is kept as flat
+/// paragraphs, so the conversion (and the view, which recurses per block) stays bounded
+/// however deeply hostile mail nests its tags.
+pub const MAX_DEPTH: usize = 100;
+
+/// The text under `node`, without recursion: an explicit stack walks the subtree. Dropped and
+/// hidden elements are skipped, `<br>` breaks the line and block elements start a paragraph.
+fn flat_text(node: NodeRef, ctx: &Ctx, flow: &mut Flow) {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        match n.value() {
+            Node::Text(t) => flow.text(t, ctx, Kind::Para),
+            Node::Element(e) => {
+                let name = e.name();
+                if DROP.contains(&name) || hidden(e) {
+                    continue;
+                }
+                if name == "br" {
+                    flow.line_break(ctx);
+                } else if BLOCKS.contains(&name) || matches!(name, "blockquote" | "ul" | "ol" | "table" | "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+                    flow.flush();
+                }
+                // Children in reverse, so they pop in document order.
+                let kids: Vec<NodeRef> = n.children().collect();
+                stack.extend(kids.into_iter().rev());
+            }
+            _ => {}
+        }
+    }
+}
+
 struct Conv {
     /// Images seen so far, for [`Image::id`].
     images: usize,
+    /// Elements open on the current path.
+    depth: usize,
 }
 
 impl Conv {
@@ -787,7 +907,12 @@ impl Conv {
     fn node(&mut self, node: NodeRef, ctx: &Ctx, flow: &mut Flow, kind: Kind) {
         match node.value() {
             Node::Text(t) => flow.text(t, ctx, kind),
-            Node::Element(e) => self.element(node, e, ctx, flow, kind),
+            Node::Element(_) if self.depth >= MAX_DEPTH => flat_text(node, ctx, flow),
+            Node::Element(e) => {
+                self.depth += 1;
+                self.element(node, e, ctx, flow, kind);
+                self.depth -= 1;
+            }
             _ => {}
         }
     }
@@ -832,7 +957,7 @@ impl Conv {
             }
             "ul" | "ol" | "menu" | "dir" => {
                 let ordered = name == "ol";
-                let start = e.attr("start").and_then(|s| s.trim().parse().ok()).unwrap_or(1);
+                let start = e.attr("start").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(1).clamp(-1_000_000, 1_000_000);
                 let mut items: Vec<Vec<Block>> = Vec::new();
                 let mut loose = Flow::default();
                 for c in node.children() {

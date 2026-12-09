@@ -1,9 +1,10 @@
 //! Remote images in HTML mail: the trusted-host allowlist and the fetch.
 //!
-//! Remote images are never loaded unless their host is on the allowlist. Matching is by exact
-//! host, ignoring case and a trailing dot: trusting `example.com` does not trust
-//! `cdn.example.com` (or the other way round), so trusting one sender never trusts others that
-//! share a parent domain. Redirects are followed only to trusted hosts for the same reason.
+//! Remote images are never loaded unless their host is on the allowlist. A trusted entry
+//! matches that host and any subdomain of it, on a dot boundary, ignoring case and a trailing
+//! dot: trusting `example.com` trusts `cdn.example.com` and `a.b.example.com`, but not
+//! `notexample.com` or the parent `com`. IP addresses match only exactly. Redirects are followed
+//! only to hosts trusted by the same rule.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -34,9 +35,16 @@ pub fn normalize_host(h: &str) -> Option<String> {
     ok.then_some(h)
 }
 
-/// Whether `host` is on `list` (exact host match, see the module docs).
+/// An IP address literal (`[v6]` or dotted digits), which never matches as a subdomain.
+fn is_ip(h: &str) -> bool {
+    h.starts_with('[') || h.split('.').all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `host` is trusted by `list`: an entry equal to it, or one it is a subdomain of
+/// (see the module docs).
 pub fn is_trusted(host: &str, list: &[String]) -> bool {
-    normalize_host(host).is_some_and(|h| list.contains(&h))
+    let Some(h) = normalize_host(host) else { return false };
+    list.iter().any(|t| *t == h || !is_ip(&h) && !is_ip(t) && h.len() > t.len() && h.ends_with(t.as_str()) && h.as_bytes()[h.len() - t.len() - 1] == b'.')
 }
 
 /// The allowlist saved in the database, sorted. Missing or unreadable is empty.
@@ -323,15 +331,22 @@ mod tests {
     }
 
     #[test]
-    fn hosts_match_exactly_ignoring_case_and_a_trailing_dot() {
+    fn hosts_match_themselves_and_subdomains_ignoring_case_and_a_trailing_dot() {
         let mut list = Vec::new();
         assert!(add_host(&mut list, "Images.Example.com."));
         assert!(!add_host(&mut list, "images.example.com"), "no duplicates");
         assert!(is_trusted("IMAGES.example.com", &list));
         assert!(is_trusted("images.example.com.", &list));
+        assert!(is_trusted("cdn.images.example.com", &list), "a subdomain is trusted");
+        assert!(is_trusted("A.B.Images.Example.COM.", &list), "a deeper subdomain is trusted");
         assert!(!is_trusted("example.com", &list), "a parent domain is not trusted");
-        assert!(!is_trusted("cdn.images.example.com", &list), "a subdomain is not trusted");
+        assert!(!is_trusted("notimages.example.com", &list), "a lookalike is not trusted");
         assert!(!is_trusted("images.example.com.evil.test", &list));
+        assert!(!is_trusted("ximages.example.com", &list));
+        assert!(!is_trusted("", &list));
+        let ips = vec!["2.3.4".to_string(), "10.0.0.1".to_string()];
+        assert!(is_trusted("10.0.0.1", &ips));
+        assert!(!is_trusted("1.2.3.4", &ips), "IP addresses match only exactly");
         assert!(remove_host(&mut list, "IMAGES.EXAMPLE.COM"));
         assert!(list.is_empty());
         assert!(!remove_host(&mut list, "images.example.com"));

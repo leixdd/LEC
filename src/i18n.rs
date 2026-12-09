@@ -553,7 +553,7 @@ pub const JA: &[(&str, &str)] = &[
     ("No trusted domains yet. Trust one from the banner above a message's blocked images.", "信頼済みのドメインはまだありません。メッセージのブロックされた画像の上に表示されるバナーから信頼できます。"),
     ("Remove", "削除"),
     ("Stop loading images from {host}", "{host} の画像の読み込みを停止"),
-    ("A domain matches exactly: trusting example.com does not trust cdn.example.com.", "ドメインは完全一致で判定されます。example.com を信頼しても cdn.example.com は信頼されません。"),
+    ("A trusted domain covers its subdomains: trusting example.com also loads images from cdn.example.com, but not from notexample.com.", "信頼したドメインにはサブドメインも含まれます。example.com を信頼すると cdn.example.com の画像も読み込みますが、notexample.com は含まれません。"),
     // MCP tool errors
     ("MCP access is disabled. Turn it on in the app: Settings › MCP.", "MCP アクセスは無効です。アプリの「設定 › MCP」で有効にしてください。"),
     ("Account {id} is not enabled for MCP (Settings › MCP).", "アカウント {id} は MCP で有効になっていません（設定 › MCP）。"),

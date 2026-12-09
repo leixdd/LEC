@@ -908,7 +908,7 @@ fn images_page(s: &State, p: &Pal) -> El {
             .child(p.button(&format!("btn-untrust-{host}"), tr("Remove"), false).label(trf!("Stop loading images from {host}", host = host))
                 .on_press(move |s: &mut State| s.untrust_host(&h))));
     }
-    page.child(p.m(tr("A domain matches exactly: trusting example.com does not trust cdn.example.com."), SMALL).wrap())
+    page.child(p.m(tr("A trusted domain covers its subdomains: trusting example.com also loads images from cdn.example.com, but not from notexample.com."), SMALL).wrap())
 }
 
 /// A checkbox row: a box with a tick, then the label.
