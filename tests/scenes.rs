@@ -6,9 +6,17 @@ use std::process::Command;
 
 use serde_json::Value;
 
+/// A fresh temp folder for one render. Tests run in parallel and may render the same scene at
+/// the same size: a per-call counter keeps them from sharing (and deleting) each other's files.
+fn render_dir(kind: &str, scene: &str, w: u32, h: u32) -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("lec-scene-{kind}-{scene}-{w}x{h}-{}-{n}", std::process::id()))
+}
+
 /// Renders `scene` at `w`×`h` and returns the tree and stderr.
 fn render(scene: &str, w: u32, h: u32) -> (Value, String) {
-    let dir = std::env::temp_dir().join(format!("lec-scene-layout-{scene}-{w}x{h}-{}", std::process::id()));
+    let dir = render_dir("layout", scene, w, h);
     std::fs::create_dir_all(&dir).unwrap();
     let tree = dir.join("tree.json");
     let out = Command::new(env!("CARGO_BIN_EXE_local-email-client"))
@@ -204,7 +212,7 @@ fn add_dialog_long_error_is_capped_and_in_view() {
 /// Renders `scene` at `w`×`h` to a screenshot and a tree; returns the tree, the RGBA pixels,
 /// the image width in pixels and the scale (pixels per point).
 fn snap(scene: &str, w: u32, h: u32) -> (Value, Vec<u8>, usize, f64) {
-    let dir = std::env::temp_dir().join(format!("lec-scene-snap-{scene}-{w}x{h}-{}", std::process::id()));
+    let dir = render_dir("snap", scene, w, h);
     std::fs::create_dir_all(&dir).unwrap();
     let (tree, png_path) = (dir.join("tree.json"), dir.join("snap.png"));
     let out = Command::new(env!("CARGO_BIN_EXE_local-email-client"))
