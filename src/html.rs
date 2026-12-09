@@ -12,7 +12,10 @@
 use std::cell::{Cell as Counter, RefCell};
 use std::collections::HashMap;
 
-use html5ever::interface::TreeSink;
+use std::rc::Rc;
+
+use html5ever::interface::{Attribute, ElementFlags, NodeOrText, QuirksMode, TreeSink};
+use html5ever::QualName;
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
 use html5ever::tree_builder::{TreeBuilder, TreeBuilderOpts};
@@ -771,17 +774,29 @@ impl Flow {
 
 type NodeRef<'a> = ego_tree::NodeRef<'a, Node>;
 
-/// Deepest nesting of start tags handed to html5ever's tree builder. Its time grows with
-/// nesting depth × tags (100,000 nested `<div>`s take over half a minute), so start tags past
-/// this depth, and their end tags, never reach it.
+/// Deepest nesting of start tags handed to html5ever's tree builder, as the [`Limiter`]
+/// counts it from the tags. Its time grows with nesting depth × tags (100,000 nested `<div>`s
+/// take over half a minute), so start tags past this depth, and their end tags, never reach it.
 pub const PARSE_DEPTH: usize = 256;
 /// Most unclosed formatting tags (`b`, `font`, `a`, …) passed on. html5ever re-opens every
 /// open formatting element in each new block, so many of them multiply the tree.
 pub const FORMAT_DEPTH: usize = 32;
-/// Most tokens (tags, text runs, comments) passed on to the tree builder; the rest of a larger
-/// document is dropped. With the depth caps this bounds the parse however the HTML is built.
-/// Real mail stays far below it.
+/// Most tokens (tags, text runs, comments) passed on to the tree builder.
 pub const MAX_TOKENS: usize = 500_000;
+/// Tree-builder steps (stack scans, node comparisons, elements created) one token may take
+/// before the stack counts as deep. Tags can't say how deep html5ever's stack really is (it
+/// ignores some end tags and moves elements in the adoption agency algorithm), but every
+/// step of every scan goes through the tree sink, where [`CountingSink`] counts it. While the
+/// stack is deep, nested start tags are dropped.
+pub const DEEP_COST: u64 = 4096;
+/// While deep, one nested start tag in this many is passed on anyway, to measure again.
+const PROBE_EVERY: u32 = 64;
+/// Tree-builder steps for a whole document; past it the rest is dropped.
+pub const WORK_BUDGET: u64 = 40_000_000;
+/// Time for a whole parse; past it the rest is dropped.
+pub const TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Largest HTML body converted, in bytes. Larger mail shows its plain text.
+pub const MAX_HTML: usize = 4 * 1024 * 1024;
 
 /// Elements that never nest: void elements, and ones a sibling start tag closes implicitly.
 const FLAT: &[&str] = &[
@@ -792,21 +807,142 @@ const FLAT: &[&str] = &[
 /// Formatting elements: the tree builder re-opens them in later blocks until their end tag.
 const FORMATTING: &[&str] = &["a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u"];
 
-/// Sits between html5ever's tokenizer and its tree builder. It sees the real tokens (so
-/// comments, quoted attributes, raw text and foreign content are exactly as the parser sees
-/// them) and drops start tags past [`PARSE_DEPTH`] (or past [`FORMAT_DEPTH`] open formatting
-/// tags) with their end tags, and everything after [`MAX_TOKENS`].
+/// A tree sink that counts the tree builder's work: every node name read and node compared
+/// (one per element visited in a stack scan) and every element created.
+struct CountingSink<S> {
+    inner: S,
+    work: Rc<Counter<u64>>,
+}
+
+impl<S> CountingSink<S> {
+    fn step(&self) {
+        self.work.set(self.work.get() + 1);
+    }
+}
+
+impl<S: TreeSink> TreeSink for CountingSink<S> {
+    type Handle = S::Handle;
+    type Output = S::Output;
+    type ElemName<'a>
+        = S::ElemName<'a>
+    where
+        Self: 'a;
+
+    fn finish(self) -> S::Output {
+        self.inner.finish()
+    }
+    fn parse_error(&self, msg: std::borrow::Cow<'static, str>) {
+        self.inner.parse_error(msg)
+    }
+    fn get_document(&self) -> S::Handle {
+        self.inner.get_document()
+    }
+    fn elem_name<'a>(&'a self, target: &'a S::Handle) -> S::ElemName<'a> {
+        self.step();
+        self.inner.elem_name(target)
+    }
+    fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> S::Handle {
+        self.step();
+        self.inner.create_element(name, attrs, flags)
+    }
+    fn create_comment(&self, text: StrTendril) -> S::Handle {
+        self.inner.create_comment(text)
+    }
+    fn create_pi(&self, target: StrTendril, data: StrTendril) -> S::Handle {
+        self.inner.create_pi(target, data)
+    }
+    fn append(&self, parent: &S::Handle, child: NodeOrText<S::Handle>) {
+        self.inner.append(parent, child)
+    }
+    fn append_based_on_parent_node(&self, element: &S::Handle, prev_element: &S::Handle, child: NodeOrText<S::Handle>) {
+        self.inner.append_based_on_parent_node(element, prev_element, child)
+    }
+    fn append_doctype_to_document(&self, name: StrTendril, public_id: StrTendril, system_id: StrTendril) {
+        self.inner.append_doctype_to_document(name, public_id, system_id)
+    }
+    fn mark_script_already_started(&self, node: &S::Handle) {
+        self.inner.mark_script_already_started(node)
+    }
+    fn pop(&self, node: &S::Handle) {
+        self.inner.pop(node)
+    }
+    fn get_template_contents(&self, target: &S::Handle) -> S::Handle {
+        self.inner.get_template_contents(target)
+    }
+    fn same_node(&self, x: &S::Handle, y: &S::Handle) -> bool {
+        self.step();
+        self.inner.same_node(x, y)
+    }
+    fn set_quirks_mode(&self, mode: QuirksMode) {
+        self.inner.set_quirks_mode(mode)
+    }
+    fn append_before_sibling(&self, sibling: &S::Handle, new_node: NodeOrText<S::Handle>) {
+        self.inner.append_before_sibling(sibling, new_node)
+    }
+    fn add_attrs_if_missing(&self, target: &S::Handle, attrs: Vec<Attribute>) {
+        self.inner.add_attrs_if_missing(target, attrs)
+    }
+    fn associate_with_form(&self, target: &S::Handle, form: &S::Handle, nodes: (&S::Handle, Option<&S::Handle>)) {
+        self.inner.associate_with_form(target, form, nodes)
+    }
+    fn remove_from_parent(&self, target: &S::Handle) {
+        self.inner.remove_from_parent(target)
+    }
+    fn reparent_children(&self, node: &S::Handle, new_parent: &S::Handle) {
+        self.inner.reparent_children(node, new_parent)
+    }
+    fn is_mathml_annotation_xml_integration_point(&self, handle: &S::Handle) -> bool {
+        self.inner.is_mathml_annotation_xml_integration_point(handle)
+    }
+    fn set_current_line(&self, line: u64) {
+        self.inner.set_current_line(line)
+    }
+    fn allow_declarative_shadow_roots(&self, intended_parent: &S::Handle) -> bool {
+        self.inner.allow_declarative_shadow_roots(intended_parent)
+    }
+    fn attach_declarative_shadow(&self, location: &S::Handle, template: &S::Handle, attrs: &[Attribute]) -> bool {
+        self.inner.attach_declarative_shadow(location, template, attrs)
+    }
+    fn maybe_clone_an_option_into_selectedcontent(&self, option: &S::Handle) {
+        self.inner.maybe_clone_an_option_into_selectedcontent(option)
+    }
+}
+
+/// Sits between html5ever's tokenizer and its tree builder, seeing the real tokens (so
+/// comments, quoted attributes, raw text and foreign content are as the parser sees them).
+/// It drops a nested start tag, and later its end tag, when
+/// - the tags so far nest [`PARSE_DEPTH`] deep, or [`FORMAT_DEPTH`] formatting tags are open;
+/// - or the tree builder's own work says its stack is deep: a token cost [`DEEP_COST`] steps.
+///
+/// And it drops everything once [`MAX_TOKENS`], [`WORK_BUDGET`] or [`TIME_BUDGET`] runs out,
+/// so no input can make one parse expensive.
 struct Limiter<S> {
     inner: S,
+    /// The tree builder's work so far, counted by [`CountingSink`].
+    work: Rc<Counter<u64>>,
+    started: std::time::Instant,
     /// Names of the start tags passed on and not yet closed, innermost last.
     open: RefCell<Vec<LocalName>>,
     /// Formatting start tags passed on and not yet ended by their own end tag.
     formatting: RefCell<Vec<LocalName>>,
     /// Dropped start tags still awaiting their end tag, by name.
     dropped: RefCell<HashMap<LocalName, usize>>,
+    /// The last measuring token cost at least [`DEEP_COST`].
+    deep: Counter<bool>,
+    /// Nested start tags dropped since the last probe.
+    since_probe: Counter<u32>,
     tokens: Counter<usize>,
+    /// A budget ran out: nothing more is passed on.
+    stopped: Counter<bool>,
     /// Start tags dropped.
     cut: Counter<usize>,
+}
+
+impl<S> Limiter<S> {
+    fn drop_tag(&self, name: &LocalName) {
+        *self.dropped.borrow_mut().entry(name.clone()).or_insert(0) += 1;
+        self.cut.set(self.cut.get() + 1);
+    }
 }
 
 impl<S: TokenSink> TokenSink for Limiter<S> {
@@ -814,19 +950,36 @@ impl<S: TokenSink> TokenSink for Limiter<S> {
 
     fn process_token(&self, token: Token, line: u64) -> TokenSinkResult<S::Handle> {
         let eof = matches!(token, Token::EOFToken);
-        if !eof && self.tokens.get() >= MAX_TOKENS {
+        if !eof && !self.stopped.get() {
+            let n = self.tokens.get();
+            let over_time = n.is_multiple_of(256) && self.started.elapsed() > TIME_BUDGET;
+            if n >= MAX_TOKENS || self.work.get() >= WORK_BUDGET || over_time {
+                self.stopped.set(true);
+            }
+        }
+        if self.stopped.get() && !eof {
             return TokenSinkResult::Continue;
         }
+        let mut nested_start = false;
         if let Token::TagToken(tag) = &token {
             let name = &tag.name;
             match tag.kind {
                 TagKind::StartTag if !tag.self_closing && !FLAT.contains(&&**name) => {
                     let fmt = FORMATTING.contains(&&**name);
                     if self.open.borrow().len() >= PARSE_DEPTH || fmt && self.formatting.borrow().len() >= FORMAT_DEPTH {
-                        *self.dropped.borrow_mut().entry(name.clone()).or_insert(0) += 1;
-                        self.cut.set(self.cut.get() + 1);
+                        self.drop_tag(name);
                         return TokenSinkResult::Continue;
                     }
+                    if self.deep.get() {
+                        let n = self.since_probe.get() + 1;
+                        if n < PROBE_EVERY {
+                            self.since_probe.set(n);
+                            self.drop_tag(name);
+                            return TokenSinkResult::Continue;
+                        }
+                        self.since_probe.set(0);
+                    }
+                    nested_start = true;
                     self.open.borrow_mut().push(name.clone());
                     if fmt {
                         self.formatting.borrow_mut().push(name.clone());
@@ -850,11 +1003,20 @@ impl<S: TokenSink> TokenSink for Limiter<S> {
                 _ => {}
             }
         }
-        // Only tokens passed on count: dropped tags cost the tree builder nothing.
         if !eof {
             self.tokens.set(self.tokens.get() + 1);
         }
-        self.inner.process_token(token, line)
+        let before = self.work.get();
+        let res = self.inner.process_token(token, line);
+        let cost = self.work.get() - before;
+        // Any token this expensive means a deep stack. Only a passed-on nested start tag (a
+        // probe) may say it is shallow again, so cheap text or unknown tags can't reset it.
+        if cost >= DEEP_COST {
+            self.deep.set(true);
+        } else if nested_start {
+            self.deep.set(false);
+        }
+        res
     }
 
     fn end(&self) {
@@ -866,25 +1028,45 @@ impl<S: TokenSink> TokenSink for Limiter<S> {
     }
 }
 
-/// Parses `html` with html5ever as a browser would, through the [`Limiter`]. Returns the DOM
-/// and how many start tags were dropped (0 for all real mail).
-pub fn parse_dom(html: &str) -> (Html, usize) {
-    let builder = TreeBuilder::new(HtmlTreeSink::new(Html::new_document()), TreeBuilderOpts::default());
+/// What [`parse_dom`] left out.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Cuts {
+    /// Nested start tags dropped.
+    pub tags: usize,
+    /// A budget ran out and the rest of the document was dropped.
+    pub truncated: bool,
+}
+
+/// Parses `html` with html5ever as a browser would, through the [`Limiter`]. Input past
+/// [`MAX_HTML`] bytes is cut off first. Returns the DOM and what was left out (nothing for
+/// real mail).
+pub fn parse_dom(html: &str) -> (Html, Cuts) {
+    let mut end = html.len().min(MAX_HTML);
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let work = Rc::new(Counter::new(0u64));
+    let sink = CountingSink { inner: HtmlTreeSink::new(Html::new_document()), work: work.clone() };
     let limiter = Limiter {
-        inner: builder,
+        inner: TreeBuilder::new(sink, TreeBuilderOpts::default()),
+        work,
+        started: std::time::Instant::now(),
         open: RefCell::new(Vec::new()),
         formatting: RefCell::new(Vec::new()),
         dropped: RefCell::new(HashMap::new()),
+        deep: Counter::new(false),
+        since_probe: Counter::new(0),
         tokens: Counter::new(0),
+        stopped: Counter::new(false),
         cut: Counter::new(0),
     };
     let tok = Tokenizer::new(limiter, TokenizerOpts::default());
     let input = BufferQueue::default();
-    input.push_back(StrTendril::from_slice(html));
+    input.push_back(StrTendril::from_slice(&html[..end]));
     while !matches!(tok.feed(&input), TokenizerResult::Done) {}
     tok.end();
-    let cut = tok.sink.cut.get();
-    (tok.sink.inner.sink.finish(), cut)
+    let cuts = Cuts { tags: tok.sink.cut.get(), truncated: tok.sink.stopped.get() || end < html.len() };
+    (tok.sink.inner.sink.finish(), cuts)
 }
 
 /// Parses `html` (a whole document or a fragment) into blocks.

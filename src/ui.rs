@@ -456,6 +456,45 @@ pub enum RemoteImg {
 
 /// Remote image fetches running at once per message.
 const FETCHERS: usize = 4;
+/// HTML conversions running at once.
+const HTML_JOBS: usize = 2;
+/// Seconds a conversion may run before the reader shows the plain text instead (a late
+/// result still replaces it). The parser's budgets bound its own work, but html5ever's
+/// tokenizer checks each new attribute of a tag against the earlier ones, which a tag with
+/// hundreds of thousands of attributes makes slow before any budget can see it.
+const HTML_TIMEOUT: f64 = 5.0;
+
+/// What a request to convert a message's HTML does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Slot {
+    /// Its conversion is already running: its result will be shown.
+    Running,
+    /// [`HTML_JOBS`] conversions are running: it waits for one to end.
+    Wait,
+    Start,
+}
+
+/// Why an HTML message shows its plain text instead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HtmlNote {
+    /// Its HTML is over [`html::MAX_HTML`].
+    TooLarge,
+    /// The conversion failed (panicked).
+    Failed,
+    /// The conversion is taking longer than [`HTML_TIMEOUT`].
+    Slow,
+}
+
+/// Converts an HTML body and, when the message has no text part, its plain-text version. A
+/// panic in the conversion is caught and gives `None`, so the reader falls back to plain text.
+fn convert_html(src: &str, has_text: bool) -> Option<(html::Doc, Option<String>)> {
+    std::panic::catch_unwind(|| {
+        let doc = html::parse(src);
+        let plain = (!has_text).then(|| doc.to_text());
+        (doc, plain)
+    })
+    .ok()
+}
 
 // ---------- State ----------
 
@@ -540,6 +579,14 @@ pub struct State {
     html: Option<HtmlView>,
     /// The message whose HTML body is being converted on a background task.
     html_loading: Option<i64>,
+    /// Messages being converted on background tasks.
+    html_jobs: HashSet<i64>,
+    /// A message waiting for a free conversion task.
+    html_waiting: Option<i64>,
+    /// The open message shows its plain text instead of its HTML, and why.
+    html_note: Option<(i64, HtmlNote)>,
+    /// When `poll` first saw the current `html_loading` (`None` until it stamps it).
+    html_loading_since: Option<f64>,
     /// The reader shows HTML mail formatted (else its plain-text version).
     show_html: bool,
     /// Hosts whose remote images load (Settings › Images), sorted.
@@ -620,6 +667,10 @@ impl State {
             images: None,
             html: None,
             html_loading: None,
+            html_jobs: HashSet::new(),
+            html_waiting: None,
+            html_note: None,
+            html_loading_since: None,
             show_html: true,
             trusted: Vec::new(),
             remote: HashMap::new(),
@@ -847,30 +898,85 @@ impl State {
     /// its remote images from trusted hosts.
     ///
     /// The conversion runs on a background task, so no message, however hostile its HTML, can
-    /// stall the UI; the reader shows "Loading message…" meanwhile. Headless runs (tests,
-    /// scenes) convert inline.
+    /// stall the UI; the reader shows "Loading message…" meanwhile. A message already being
+    /// converted is not converted again, and at most [`HTML_JOBS`] run at once (the latest
+    /// request waits for a free one). Headless runs (tests, scenes) convert inline.
     fn build_html(&mut self) {
         self.html = None;
         self.html_loading = None;
-        let Some((id, src, has_text)) = self.open.as_ref().and_then(|d| d.html.as_ref().map(|p| (d.row.id, p.html.clone(), p.has_text))) else { return };
-        fn convert(src: &str, has_text: bool) -> (html::Doc, Option<String>) {
-            let doc = html::parse(src);
-            let plain = (!has_text).then(|| doc.to_text());
-            (doc, plain)
+        self.html_loading_since = None;
+        self.html_note = None;
+        let Some((id, len)) = self.open.as_ref().and_then(|d| d.html.as_ref().map(|p| (d.row.id, p.html.len()))) else { return };
+        if len > html::MAX_HTML {
+            self.html_note = Some((id, HtmlNote::TooLarge));
+            return;
         }
-        if let Some(h) = self.handle.clone().filter(|_| !rune::is_headless() && !self.scene) {
-            let task_src = src.clone();
-            let spawned = rune::task::spawn("html", move || {
-                let (doc, plain) = convert(&task_src, has_text);
-                h.update(move |s, _| s.html_ready(id, doc, plain));
-            });
-            if spawned.is_ok() {
-                self.html_loading = Some(id);
-                return;
+        if self.handle.is_some() && !rune::is_headless() && !self.scene {
+            self.html_loading = Some(id);
+            match self.conversion_slot(id) {
+                Slot::Running => return,
+                Slot::Wait => {
+                    self.html_waiting = Some(id);
+                    return;
+                }
+                Slot::Start if self.start_conversion(id) => return,
+                Slot::Start => self.html_loading = None,
             }
         }
-        let (doc, plain) = convert(&src, has_text);
-        self.html_ready(id, doc, plain);
+        let res = self.open.as_ref().and_then(|d| d.html.as_ref()).and_then(|p| convert_html(&p.html, p.has_text));
+        self.html_finished(id, res);
+    }
+
+    /// Whether message `id` can start converting now.
+    fn conversion_slot(&self, id: i64) -> Slot {
+        if self.html_jobs.contains(&id) {
+            Slot::Running
+        } else if self.html_jobs.len() >= HTML_JOBS {
+            Slot::Wait
+        } else {
+            Slot::Start
+        }
+    }
+
+    /// Converts the open message `id` on a background task. False when no task could start.
+    fn start_conversion(&mut self, id: i64) -> bool {
+        let (Some(h), Some((src, has_text))) = (self.handle.clone(), self.open.as_ref().filter(|d| d.row.id == id).and_then(|d| d.html.as_ref()).map(|p| (p.html.clone(), p.has_text))) else {
+            return false;
+        };
+        let spawned = rune::task::spawn("html", move || {
+            let res = convert_html(&src, has_text);
+            h.update(move |s, _| {
+                s.html_jobs.remove(&id);
+                s.html_finished(id, res);
+                s.start_waiting();
+            });
+        });
+        if spawned.is_ok() {
+            self.html_jobs.insert(id);
+        }
+        spawned.is_ok()
+    }
+
+    /// Starts the conversion that waited for a free task, if its message is still open.
+    fn start_waiting(&mut self) {
+        let Some(id) = self.html_waiting.take() else { return };
+        let open = self.open.as_ref().map(|d| d.row.id) == Some(id);
+        if open && self.html_loading == Some(id) && !self.html_jobs.contains(&id) && !self.start_conversion(id) {
+            self.html_finished(id, None);
+        }
+    }
+
+    /// A conversion of message `id` ended: shows it, or on failure (`None`) the plain text with
+    /// a note. Ignored when another message is open.
+    fn html_finished(&mut self, id: i64, res: Option<(html::Doc, Option<String>)>) {
+        if self.open.as_ref().map(|d| d.row.id) != Some(id) {
+            return;
+        }
+        self.html_loading = None;
+        match res {
+            Some((doc, plain)) => self.html_ready(id, doc, plain),
+            None => self.html_note = Some((id, HtmlNote::Failed)),
+        }
     }
 
     /// Shows a converted HTML body, if message `id` is still the open one.
@@ -879,6 +985,7 @@ impl State {
             return;
         }
         self.html_loading = None;
+        self.html_note = None;
         self.html = Some(HtmlView { id, hosts: doc.remote_hosts(), doc, inline: HashMap::new(), plain });
         self.load_inline();
         self.fetch_trusted();
@@ -1934,6 +2041,21 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.follow_smtp_host() {
         changed = true;
     }
+    // A conversion running past HTML_TIMEOUT: show the plain text meanwhile.
+    match (s.html_loading, s.html_loading_since) {
+        (None, _) => s.html_loading_since = None,
+        (Some(_), None) => {
+            s.html_loading_since = Some(now);
+            tx.wake_after(Duration::from_secs_f64(HTML_TIMEOUT));
+        }
+        (Some(id), Some(t)) if now - t >= HTML_TIMEOUT => {
+            s.html_loading = None;
+            s.html_loading_since = None;
+            s.html_note = Some((id, HtmlNote::Slow));
+            changed = true;
+        }
+        (Some(_), Some(t)) => tx.wake_after(Duration::from_secs_f64(HTML_TIMEOUT - (now - t))),
+    }
     for (slot, secs) in [(s.undo.as_mut().map(|u| &mut u.at), 5.0), (s.copied.as_mut(), 2.0), (s.sent_note.as_mut(), 3.0)] {
         let Some(at) = slot else { continue };
         match *at {
@@ -2039,6 +2161,7 @@ fn scene_empty(s: &mut State) {
     s.remote.clear();
     s.html = None;
     s.html_loading = None;
+    s.html_note = None;
     s.show_html = true;
     s.reload_accounts();
     s.selected = None;
@@ -3034,6 +3157,70 @@ mod tests {
         s.trust_host("example.net");
         assert!(s.blocked_hosts().is_empty(), "every host is a subdomain of a trusted one: no banner");
         assert_eq!(s.trusted, ["example.com", "example.net"]);
+    }
+
+    /// HTML over the size cap is never parsed: the reader shows the plain text with a note.
+    #[test]
+    fn oversized_html_falls_back_to_plain_text() {
+        let (mut s, dir) = offline_state("html-too-large");
+        let body = format!("<p>big</p>{}", "<p>filler text</p>".repeat(html::MAX_HTML / 18 + 10));
+        let raw = format!("From: a@x.test\r\nTo: b@x.test\r\nSubject: Big\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n{body}");
+        {
+            let conn = s.db.as_ref().unwrap();
+            let path = crate::save_eml(&dir, "big", raw.as_bytes()).unwrap();
+            db::insert_message(conn, s.accounts[0].cfg.id, "big", &path, raw.as_bytes()).unwrap();
+        }
+        s.reload_rows();
+        let id = s.rows[0].id;
+        s.open_message(id);
+        assert!(s.html_view().is_none(), "not converted");
+        assert_eq!(s.html_note, Some((id, HtmlNote::TooLarge)));
+        assert_eq!(s.html_loading, None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A conversion that panics falls back to plain text instead of loading forever, and a
+    /// result for a message no longer open is ignored.
+    #[test]
+    fn a_failed_conversion_falls_back_to_plain_text() {
+        let mut s = State::new(db::memory_location(), None);
+        scene_html_mail(&mut s);
+        let id = s.open.as_ref().unwrap().row.id;
+        // As a background task would leave it.
+        s.html = None;
+        s.html_loading = Some(id);
+        s.html_finished(id, None);
+        assert_eq!(s.html_loading, None, "not stuck on Loading message…");
+        assert_eq!(s.html_note, Some((id, HtmlNote::Failed)));
+        assert!(s.html_view().is_none());
+        s.html_note = None;
+        s.html_finished(id + 1, None);
+        assert_eq!(s.html_note, None, "another message's result changes nothing");
+        // The conversion itself turns a panic into None.
+        assert!(convert_html("<p>ok</p>", false).is_some());
+    }
+
+    /// Reopening a message whose conversion is still running starts no second one, and past
+    /// `HTML_JOBS` running conversions the newest request waits.
+    #[test]
+    fn conversions_are_not_repeated_or_unbounded() {
+        let mut s = State::new(db::memory_location(), None);
+        scene_html_mail(&mut s);
+        let id = s.open.as_ref().unwrap().row.id;
+        assert_eq!(s.conversion_slot(id), Slot::Start);
+        s.html_jobs = HashSet::from([id]);
+        assert_eq!(s.conversion_slot(id), Slot::Running, "a reopened message reuses its running conversion");
+        s.html_jobs = HashSet::from([-1]);
+        assert_eq!(s.conversion_slot(id), Slot::Start);
+        s.html_jobs = HashSet::from([-1, -2]);
+        assert_eq!(s.conversion_slot(id), Slot::Wait, "at most HTML_JOBS run at once");
+        s.html_waiting = Some(id);
+        s.html_loading = Some(id);
+        // No handle in unit tests: a waiting conversion that cannot start falls back.
+        s.start_waiting();
+        assert_eq!(s.html_waiting, None);
+        assert_eq!(s.html_note, Some((id, HtmlNote::Failed)));
+        assert_eq!(s.html_loading, None);
     }
 
     #[test]

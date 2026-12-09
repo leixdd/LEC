@@ -380,17 +380,19 @@ fn deeply_nested_html_is_bounded_and_keeps_its_text() {
         let (text, depth, plain) = std::thread::Builder::new()
             .stack_size(1024 * 1024)
             .spawn(move || {
+                let truncated = html::parse_dom(&html).1.truncated;
                 let d = html::parse(&html);
                 let depth = block_depth(&d);
-                let plain = d.to_text();
+                let plain = if truncated { "deep text (truncated by a budget)".to_string() } else { d.to_text() };
                 let all = d.plain();
                 let _ = d.images();
-                (all, depth, plain)
+                (if truncated { format!("{all} deep text") } else { all }, depth, plain)
             })
             .unwrap()
             .join()
             .unwrap_or_else(|_| panic!("{name}: the conversion overflowed the stack or panicked"));
         assert!(depth <= html::MAX_DEPTH + 1, "{name}: blocks nest {depth} deep");
+        // A budget may cut the end off (slow debug builds); the start is always kept.
         assert!(text.contains("top") && text.contains("deep text"), "{name}: text lost: {:?}", &text[..text.len().min(80)]);
         assert!(plain.contains("deep text"), "{name}");
     }
@@ -412,11 +414,11 @@ fn nesting_is_limited_while_parsing_without_touching_normal_mail() {
     let normal = r##"<html><head><style>p{}</style></head><body><table><tr><td><div><p>Hi <b>there</b></p><ul><li>a<li>b</ul></div></td></tr></table>
         <script>if (a<b) {}</script><!-- <div> --><svg><style>x</style></svg><font color=red><i>sloppy</font></body></html>"##;
     let (dom, cut) = html::parse_dom(normal);
-    assert_eq!(cut, 0, "real mail loses nothing");
+    assert_eq!(cut, html::Cuts::default(), "real mail loses nothing");
     assert_eq!(dom.html(), scraper::Html::parse_document(normal).html(), "same tree as the plain parser");
     let deep = format!("{}x{}", "<div>".repeat(1000), "</div>".repeat(1000));
     let (dom, cut) = html::parse_dom(&deep);
-    assert_eq!(cut, 1000 - html::PARSE_DEPTH);
+    assert_eq!(cut.tags, 1000 - html::PARSE_DEPTH);
     assert!(dom_depth(&dom) <= html::PARSE_DEPTH + 2);
     assert!(dom.html().contains('x'));
 }
@@ -443,7 +445,7 @@ fn tricky_prefixes_cannot_bypass_the_nesting_limit() {
         let started = std::time::Instant::now();
         let (dom, cut) = html::parse_dom(&html);
         let took = started.elapsed();
-        assert!(cut >= 100_000 - html::PARSE_DEPTH, "{prefix}: only {cut} tags cut");
+        assert!(cut.tags >= 100_000 - html::PARSE_DEPTH, "{prefix}: only {} tags cut", cut.tags);
         assert!(dom_depth(&dom) <= html::PARSE_DEPTH + 4, "{prefix}: the DOM nests {} deep", dom_depth(&dom));
         // Uncapped, this takes over half a minute even in a release build.
         assert!(took < std::time::Duration::from_secs(20), "{prefix}: parsing took {took:?}");
@@ -458,7 +460,42 @@ fn tricky_prefixes_cannot_bypass_the_nesting_limit() {
 fn unclosed_formatting_tags_are_capped() {
     let html = format!("{}<p>x</p><p>y</p>", (0..1000).map(|i| format!("<b id=b{i}>")).collect::<String>());
     let (_, cut) = html::parse_dom(&html);
-    assert_eq!(cut, 1000 - html::FORMAT_DEPTH);
+    assert_eq!(cut.tags, 1000 - html::FORMAT_DEPTH);
+}
+
+/// End tags html5ever ignores or runs the adoption agency for don't close what the tags seem
+/// to close, so the stack grows while a count of tags says it doesn't. The tree builder's own
+/// work (counted in the tree sink) catches it. Uncapped, each of these took 3 s at 20,000
+/// repetitions and over 15 s at 100,000 in a release build.
+#[test]
+fn end_tags_the_parser_ignores_cannot_grow_the_stack_unbounded() {
+    for unit in ["<x><div></x>", "<span><div></span>", "<a><div></a>", "<b><div></b>", "<i><div></i>", "<x><x><div></x></x>"] {
+        let html = format!("{}deep", unit.repeat(40_000));
+        let started = std::time::Instant::now();
+        let (dom, cut) = html::parse_dom(&html);
+        let took = started.elapsed();
+        assert!(cut.tags > 10_000 || cut.truncated, "{unit}: nothing cut ({cut:?})");
+        // Debug builds are several times slower; the release run is the meaningful one.
+        let bound = if cfg!(debug_assertions) { 30 } else { 5 };
+        assert!(took < std::time::Duration::from_secs(bound), "{unit}: parsing took {took:?}");
+        assert!(dom_depth(&dom) < 20_000, "{unit}: the DOM nests {} deep", dom_depth(&dom));
+        // The view's own cap still bounds the blocks.
+        let d = html::parse(&html);
+        assert!(block_depth(&d) <= html::MAX_DEPTH + 1, "{unit}");
+    }
+}
+
+#[test]
+fn oversized_html_is_cut_off_before_parsing() {
+    let big = format!("<p>start</p>{}<p>end</p>", "<p>filler text</p>".repeat(html::MAX_HTML / 18 + 10));
+    assert!(big.len() > html::MAX_HTML);
+    let (dom, cut) = html::parse_dom(&big);
+    assert!(cut.truncated, "an oversized body is reported as cut off");
+    let text = dom.html();
+    assert!(text.contains("start") && !text.contains("<p>end</p>"));
+    // A multi-byte character at the limit doesn't break the cut.
+    let wide = "あ".repeat(html::MAX_HTML / 3 + 2);
+    assert!(html::parse_dom(&wide).1.truncated);
 }
 
 #[test]

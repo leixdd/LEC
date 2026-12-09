@@ -508,6 +508,14 @@ fn reader(s: &State, p: &Pal) -> El {
             content = content.child(body::html_body(s, hv));
         }
         None => {
+            if let Some((_, note)) = s.html_note.filter(|(id, _)| *id == m.id) {
+                let why = match note {
+                    super::HtmlNote::TooLarge => tr("This message's HTML is too large to show formatted, so its plain text is shown."),
+                    super::HtmlNote::Failed => tr("This message could not be shown formatted, so its plain text is shown."),
+                    super::HtmlNote::Slow => tr("This message is taking long to show formatted, so its plain text is shown for now."),
+                };
+                content = content.child(p.m(why, SMALL).key("reader-html-note").role("status").wrap());
+            }
             let body = s.html_view().and_then(|h| h.plain.clone()).unwrap_or_else(|| d.body.clone());
             content = content.child(text(body).key("reader-body").font(READ).color(p.text).wrap().w_full());
         }
