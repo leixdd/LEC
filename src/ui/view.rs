@@ -896,7 +896,7 @@ fn language_page(s: &State, p: &Pal, system: Lang) -> El {
     }
     col().key("settings-language").w_full().padding(20.0).gap(14.0)
         .child(p.t(tr("Language"), HEAD))
-        .child(p.m(tr("Choose the language of the app. System follows your Mac's language."), SMALL).wrap())
+        .child(p.m(tr("Choose the language of the app. System follows your computer's language."), SMALL).wrap())
         .child(group)
         .child(p.m(tr("Changes apply immediately."), SMALL))
 }

@@ -421,7 +421,7 @@ pub const JA: &[(&str, &str)] = &[
     ("Copy prompt", "プロンプトをコピー"),
     // Settings › Language
     ("System ({language})", "システム（{language}）"),
-    ("Choose the language of the app. System follows your Mac's language.", "アプリの表示言語を選択します。「システム」を選ぶと、Mac の言語設定に従います。"),
+    ("Choose the language of the app. System follows your computer's language.", "アプリの表示言語を選択します。「システム」を選ぶと、OS の言語設定に従います。"),
     ("Changes apply immediately.", "変更はすぐに反映されます。"),
     // Compose
     ("New message", "新規メッセージ"),
