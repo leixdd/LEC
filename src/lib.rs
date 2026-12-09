@@ -121,12 +121,34 @@ pub fn fmt_unix(secs: i64) -> String {
     format!("{} UTC", fmt_date(&mail_parser::DateTime::from_timestamp(secs)))
 }
 
+/// Whether message file names must also be distinct on a case-insensitive file system that
+/// reserves device names (Windows): upper-case letters are hex-encoded, and so is the first
+/// byte of a reserved name. Elsewhere names stay as they always were.
+const PORTABLE_FILE_NAMES: bool = cfg!(windows);
+
+/// Windows device names, reserved as a file name stem in any case and with any extension.
+const RESERVED_STEMS: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4",
+    "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 /// File name for a message id: ASCII letters, digits and `-` kept, every other byte
-/// written as `_xx` hex. Injective, and never contains a path separator or `..`.
-fn file_name(id: &str) -> String {
+/// written as `_xx` hex (upper-case letters and reserved device names too on Windows, see
+/// [`file_name_for`]). Injective, and never contains a path separator or `..`.
+pub(crate) fn file_name(id: &str) -> String {
+    file_name_for(id, PORTABLE_FILE_NAMES)
+}
+
+/// [`file_name`], with `portable` choosing the Windows-safe form: upper-case ASCII letters are
+/// written as `_xx` too (so ids differing only in case get different names on NTFS), and a
+/// reserved device name (`CON`, `nul`, `COM1`, ...) has its first byte written as `_xx`. Both
+/// forms decode with [`uid_from_file_name`].
+fn file_name_for(id: &str, portable: bool) -> String {
+    let reserved = portable && RESERVED_STEMS.iter().any(|r| r.eq_ignore_ascii_case(id));
     let mut s = String::with_capacity(id.len() + 4);
-    for b in id.bytes() {
-        if b.is_ascii_alphanumeric() || b == b'-' {
+    for (i, b) in id.bytes().enumerate() {
+        let keep = (b.is_ascii_alphanumeric() || b == b'-') && !(portable && b.is_ascii_uppercase()) && !(reserved && i == 0);
+        if keep {
             s.push(b as char);
         } else {
             s.push_str(&format!("_{b:02x}"));
@@ -1051,6 +1073,33 @@ mod tests {
 
     fn oversized<T>(r: Result<T, String>) -> bool {
         r.is_err_and(|e| e.starts_with(OVERSIZED))
+    }
+
+    #[test]
+    fn portable_file_names_encode_upper_case_and_device_names_and_decode_back() {
+        let cases = [
+            ("abc", "abc.eml", "abc.eml"),
+            ("AbC", "AbC.eml", "_41b_43.eml"),
+            ("uid/1", "uid_2f1.eml", "uid_2f1.eml"),
+            ("con", "con.eml", "_63on.eml"),
+            ("CON", "CON.eml", "_43_4f_4e.eml"),
+            ("Lpt9", "Lpt9.eml", "_4cpt9.eml"),
+            ("com10", "com10.eml", "com10.eml"),
+            ("console", "console.eml", "console.eml"),
+            ("nul.x", "nul_2ex.eml", "nul_2ex.eml"),
+        ];
+        for (id, unix, windows) in cases {
+            assert_eq!(file_name_for(id, false), unix, "{id}");
+            assert_eq!(file_name_for(id, true), windows, "{id}");
+            assert_eq!(uid_from_file_name(unix).as_deref(), Some(id));
+            assert_eq!(uid_from_file_name(windows).as_deref(), Some(id));
+        }
+        // Distinct even where case is ignored.
+        let mut lower: Vec<String> = ["a", "A", "ab", "aB", "Ab", "AB"].iter().map(|id| file_name_for(id, true).to_lowercase()).collect();
+        lower.sort();
+        lower.dedup();
+        assert_eq!(lower.len(), 6);
+        assert_eq!(file_name("AbC"), file_name_for("AbC", cfg!(windows)));
     }
 
     #[test]

@@ -508,6 +508,41 @@ pub fn reconcile(conn: &Connection, a: &Account) -> Result<usize> {
     Ok(parsed)
 }
 
+/// Renames the account's message files that still carry an older name for their id to the name
+/// [`crate::save_eml`] gives now, and points their rows at the new name. On Windows that is a
+/// name with upper-case letters or a reserved device name (a store from before Windows support,
+/// or copied from another OS): on NTFS such a name can collide with another id's. Elsewhere
+/// names never changed, so nothing is renamed. Only a file whose name decodes to its row's id
+/// is renamed, within its own folder and never over an existing file; a missing file is left
+/// alone. Idempotent. Returns how many files were renamed.
+pub fn rename_legacy_files(conn: &Connection, account: i64) -> Result<usize> {
+    let rows: Vec<(i64, String, String)> = {
+        let mut st = conn.prepare("SELECT id, uid, path FROM messages WHERE account_id = ?1")?;
+        st.query_map([account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_>>()?
+    };
+    let mut renamed = 0;
+    for (id, uid, path) in rows {
+        let old = PathBuf::from(&path);
+        let Some(name) = old.file_name().and_then(|n| n.to_str()) else { continue };
+        let want = crate::file_name(&uid);
+        if name == want || crate::uid_from_file_name(name).as_deref() != Some(uid.as_str()) {
+            continue;
+        }
+        let new = old.with_file_name(&want);
+        // Never over anything already there (on NTFS a lookup ignores case).
+        if !old.is_file() || std::fs::symlink_metadata(&new).is_ok() || std::fs::rename(&old, &new).is_err() {
+            continue;
+        }
+        if let Err(e) = conn.execute("UPDATE messages SET path = ?1 WHERE id = ?2", params![new.to_string_lossy(), id]) {
+            // Keep the row and the file in step: the file goes back under the row's name.
+            std::fs::rename(&new, &old).ok();
+            return Err(e);
+        }
+        renamed += 1;
+    }
+    Ok(renamed)
+}
+
 /// Records the outcome of a fetch. `server_total` and `last_sync` are kept when `None`.
 pub fn set_sync_result(conn: &Connection, account: i64, server_total: Option<i64>, last_sync: Option<i64>, last_error: Option<&str>) -> Result<()> {
     conn.execute("INSERT OR IGNORE INTO account_stats(account_id) VALUES (?1)", [account])?;

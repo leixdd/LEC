@@ -1243,6 +1243,15 @@ impl State {
                 }
                 Err(e) => store_error = Some(trf!("Could not import existing .eml files: {error}", error = e)),
             }
+            // Windows: files named before ids were encoded for NTFS get today's names (elsewhere
+            // names never changed).
+            if cfg!(windows) {
+                match db::rename_legacy_files(&conn, id) {
+                    Ok(0) => {}
+                    Ok(_) => h.update(move |s, _| s.fetched_some(id)),
+                    Err(e) => store_error = store_error.or(Some(trf!("Could not import existing .eml files: {error}", error = e))),
+                }
+            }
             let mut total = None;
             // New rows are shown in batches, not one refresh per message.
             let mut pending = 0usize;
