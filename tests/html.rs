@@ -316,6 +316,23 @@ fn the_trusted_host_list_persists_in_the_database() {
 }
 
 #[test]
+fn stored_public_suffixes_are_dropped_when_the_list_is_read() {
+    // Entries saved before the public-suffix rule (or edited by hand): suffixes from the ICANN
+    // and private sections go, and the registrable domains under them stay.
+    let conn = local_email_client::db::open(&local_email_client::db::memory_location()).unwrap();
+    let stored: Vec<String> = ["co.uk", "com.au", "ac.jp", "github.io", "blogspot.com", "s3.amazonaws.com", "example.co.uk", "user.github.io"].map(String::from).to_vec();
+    remote::save_trusted(&conn, &stored).unwrap();
+    let list = remote::load_trusted(&conn).unwrap();
+    assert_eq!(list, ["example.co.uk", "user.github.io"]);
+    for suffix in ["co.uk", "com.au", "ac.jp", "github.io", "blogspot.com", "s3.amazonaws.com"] {
+        assert!(!remote::is_trusted(&format!("shop.{suffix}"), &list), "a stored {suffix} trusts nothing");
+    }
+    assert!(remote::is_trusted("img.user.github.io", &list), "a site under a trusted registrable domain");
+    assert!(!remote::is_trusted("other.github.io", &list), "a sibling site is not trusted");
+    assert!(remote::is_trusted("cdn.example.co.uk", &list));
+}
+
+#[test]
 fn the_plain_text_version_keeps_breaks_and_drops_hidden_content() {
     let d = html::parse(
         r##"<div style="display:none">Preheader you never see</div><h1>Order shipped</h1><p>Hello <b>Lei</b>,<br>thanks.</p>

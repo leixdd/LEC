@@ -376,6 +376,15 @@ fn settings_images_lists_trusted_domains() {
     check_in("settings-images", "settings-dialog", 1280, 800, &["btn-untrust-cdn.example.org", "btn-untrust-img.shop.example.com", "settings-nav-images"]);
 }
 
+/// Settings › Images says that a domain shared by many sites can't be trusted, and what to
+/// trust instead.
+#[test]
+fn settings_images_explains_that_shared_domains_cannot_be_trusted() {
+    let (tree, stderr) = render("settings-images", 1280, 800);
+    assert!(!stderr.contains("0 pt tall"), "{stderr}");
+    assert!(tree.to_string().contains("Domains shared by many sites, like co.uk or github.io, can't be trusted"), "the note is shown");
+}
+
 /// A huge HTML message (20,000 table rows) draws only its first part, with a note and a
 /// Show plain text button, so drawing can't stall the UI.
 #[test]
