@@ -68,9 +68,22 @@ Connecting: if these tools are not available to you, guide me to connect:
 3. In the app, Settings › MCP: turn on \"Enable MCP server\" and tick the accounts to share.")
 }
 
-/// `s` as one POSIX shell word, single-quoted.
+/// `s` as one word of the shell the user types `claude mcp add` into: POSIX sh on macOS and
+/// Linux, PowerShell or cmd on Windows.
 fn shell_quote(s: &str) -> String {
+    if cfg!(windows) { windows_quote(s) } else { posix_quote(s) }
+}
+
+/// `s` as one POSIX shell word, single-quoted.
+fn posix_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// `s` (a Windows path, which never contains `"`) as one word for both PowerShell and cmd:
+/// double-quoted. PowerShell expands `$` and `` ` `` inside double quotes, so a path with either
+/// is single-quoted for PowerShell (the Windows 11 default shell), `'` doubled.
+fn windows_quote(s: &str) -> String {
+    if s.contains(['$', '`']) { format!("'{}'", s.replace('\'', "''")) } else { format!("\"{s}\"") }
 }
 
 /// Whether MCP is on, and the account ids ticked for it.
@@ -241,9 +254,19 @@ fn date(ts: i64) -> String {
 mod tests {
     use super::*;
 
+    /// This binary's path as an installed app would have it, and how the prompt quotes it.
+    #[cfg(not(windows))]
+    const EXE: (&str, &str) = (
+        "/Applications/Local Email Client.app/Contents/MacOS/local-email-client",
+        "'/Applications/Local Email Client.app/Contents/MacOS/local-email-client'",
+    );
+    #[cfg(windows)]
+    const EXE: (&str, &str) =
+        (r"C:\Users\me\Local Email Client\local-email-client.exe", r#""C:\Users\me\Local Email Client\local-email-client.exe""#);
+
     #[test]
     fn agent_prompt_names_every_tool_says_read_only_and_how_to_connect() {
-        let exe = "/Applications/Local Email Client.app/Contents/MacOS/local-email-client";
+        let (exe, quoted) = EXE;
         let prompt = agent_prompt(exe, Lang::En);
         let names: Vec<_> = tools().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
         assert_eq!(names.len(), 3);
@@ -251,14 +274,14 @@ mod tests {
             assert!(prompt.contains(&format!("{name}(")), "agent prompt does not name {name}");
         }
         assert!(prompt.contains("read-only"));
-        assert!(prompt.contains(&format!("claude mcp add local-email-client -- '{exe}' --mcp")));
+        assert!(prompt.contains(&format!("claude mcp add local-email-client -- {quoted} --mcp")));
         assert!(prompt.contains(&client_config(exe)));
         assert!(prompt.contains("Settings › MCP"));
     }
 
     #[test]
     fn japanese_agent_prompt_names_every_tool_and_the_japanese_settings() {
-        let exe = "/Applications/Local Email Client.app/Contents/MacOS/local-email-client";
+        let (exe, quoted) = EXE;
         let prompt = agent_prompt(exe, Lang::Ja);
         for t in tools().as_array().unwrap() {
             let name = t["name"].as_str().unwrap();
@@ -266,7 +289,7 @@ mod tests {
         }
         assert!(prompt.contains("読み取り専用"));
         assert!(prompt.contains("from:alice  subject:invoice  has:attachment  has:code  is:unread  is:starred"), "operators stay as they are");
-        assert!(prompt.contains(&format!("claude mcp add local-email-client -- '{exe}' --mcp")));
+        assert!(prompt.contains(&format!("claude mcp add local-email-client -- {quoted} --mcp")));
         assert!(prompt.contains(&client_config(exe)));
         // It names the Japanese UI: Settings › MCP and the switch's label.
         assert!(prompt.contains(&format!("{} › MCP", tr_in(Lang::Ja, "Settings"))));
@@ -276,7 +299,16 @@ mod tests {
 
     #[test]
     fn shell_quote_survives_spaces_and_quotes() {
-        assert_eq!(shell_quote("/a b/c"), "'/a b/c'");
-        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        assert_eq!(posix_quote("/a b/c"), "'/a b/c'");
+        assert_eq!(posix_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn windows_quote_double_quotes_and_keeps_dollar_and_backtick_literal() {
+        assert_eq!(windows_quote(r"C:\Program Files\a.exe"), r#""C:\Program Files\a.exe""#);
+        assert_eq!(windows_quote(r"C:\it's\a.exe"), r#""C:\it's\a.exe""#);
+        // PowerShell would expand these inside double quotes.
+        assert_eq!(windows_quote(r"C:\$x\it's\a.exe"), r"'C:\$x\it''s\a.exe'");
+        assert_eq!(windows_quote(r"C:\a`b\a.exe"), r"'C:\a`b\a.exe'");
     }
 }
