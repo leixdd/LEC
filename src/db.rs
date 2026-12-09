@@ -872,6 +872,7 @@ pub struct Disk {
 
 /// The volume holding `path`, from `statvfs`.
 // The statvfs field types differ by platform (u32 block counts on macOS), hence the casts.
+#[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
 pub fn disk_space(path: &Path) -> std::io::Result<Disk> {
     use std::os::unix::ffi::OsStrExt;
@@ -886,6 +887,23 @@ pub fn disk_space(path: &Path) -> std::io::Result<Disk> {
     let block = st.f_frsize as u64;
     let total = st.f_blocks as u64 * block;
     Ok(Disk { total, used: total.saturating_sub(st.f_bfree as u64 * block), free: st.f_bavail as u64 * block })
+}
+
+/// The volume holding `path` (an existing directory), from `GetDiskFreeSpaceExW`.
+#[cfg(windows)]
+pub fn disk_space(path: &Path) -> std::io::Result<Disk> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    if wide[..wide.len() - 1].contains(&0) {
+        return Err(std::io::Error::other("path contains a NUL"));
+    }
+    let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path, and the three out-pointers are valid u64s.
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Disk { total, used: total.saturating_sub(total_free), free })
 }
 
 /// Disk and database sizes for Settings › Storage.
@@ -919,6 +937,21 @@ impl StorageInfo {
     }
 }
 
+/// The folder whose volume Settings › Storage shows for an in-memory database: the home folder
+/// (else `/`) on Unix, `%LOCALAPPDATA%` (else `%SystemDrive%\`) on Windows.
+fn memory_volume() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(p) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) {
+            return p;
+        }
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        PathBuf::from(format!("{drive}\\"))
+    }
+    #[cfg(not(windows))]
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+}
+
 pub fn is_memory(loc: &str) -> bool {
     loc.starts_with("file:") && loc.contains("mode=memory")
 }
@@ -937,7 +970,7 @@ pub fn storage_info(loc: &str) -> Result<StorageInfo> {
     };
     let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
     let volume = if is_memory(loc) {
-        std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+        memory_volume()
     } else {
         let path = PathBuf::from(loc);
         let side = |ext: &str| PathBuf::from(format!("{loc}-{ext}"));
