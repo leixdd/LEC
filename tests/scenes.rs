@@ -1,6 +1,7 @@
 //! Renders the Account and Settings scenes headless with the real binary and checks the layout:
 //! no scroll viewport collapses to 0 pt, and the dialog's controls are drawn inside it, inside
-//! the window, and can be pressed. Scenes use an in-memory database and a temp HOME.
+//! the window, and can be pressed. Scenes use an in-memory database and a temp HOME (and temp
+//! TMP, TEMP, LOCALAPPDATA and APPDATA on Windows).
 
 use std::process::Command;
 
@@ -26,6 +27,11 @@ fn render(scene: &str, w: u32, h: u32) -> (Value, String) {
         // The redesign scene refills a fixed temp folder: each render gets its own, so renders
         // running in parallel never delete each other's demo files.
         .env("TMPDIR", &dir)
+        // Windows: its temp folder (TMP, then TEMP) and app data folders, never the real ones.
+        .env("TMP", &dir)
+        .env("TEMP", &dir)
+        .env("LOCALAPPDATA", &dir)
+        .env("APPDATA", &dir)
         .env_remove("LOCAL_EMAIL_CLIENT_DB")
         .env_remove("LOCAL_EMAIL_CLIENT_CONFIG")
         .output()
@@ -222,6 +228,11 @@ fn snap(scene: &str, w: u32, h: u32) -> (Value, Vec<u8>, usize, f64) {
         .arg(&tree)
         .env("HOME", &dir)
         .env("TMPDIR", &dir)
+        // Windows: its temp folder (TMP, then TEMP) and app data folders, never the real ones.
+        .env("TMP", &dir)
+        .env("TEMP", &dir)
+        .env("LOCALAPPDATA", &dir)
+        .env("APPDATA", &dir)
         .env_remove("LOCAL_EMAIL_CLIENT_DB")
         .env_remove("LOCAL_EMAIL_CLIENT_CONFIG")
         .output()

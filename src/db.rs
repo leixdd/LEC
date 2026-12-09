@@ -126,13 +126,14 @@ pub fn default_location() -> Location {
 
 /// `$LOCAL_EMAIL_CLIENT_DB`, or `mail.db` in the app's data folder
 /// (`~/Library/Application Support/local-email-client` on macOS,
-/// `$XDG_DATA_HOME/local-email-client` or `~/.local/share/local-email-client` on Linux),
+/// `$XDG_DATA_HOME/local-email-client` or `~/.local/share/local-email-client` on Linux,
+/// `%LOCALAPPDATA%\local-email-client` on Windows),
 /// headless or not (the `--mcp` server always reads the real database).
 pub fn file_location() -> Location {
     if let Some(p) = std::env::var_os("LOCAL_EMAIL_CLIENT_DB") {
         return p.to_string_lossy().into_owned();
     }
-    crate::app_dir("XDG_DATA_HOME", ".local/share").join("mail.db").to_string_lossy().into_owned()
+    crate::app_dir(crate::AppFolder::Data).join("mail.db").to_string_lossy().into_owned()
 }
 
 /// Opens the database at `loc` read-only: no file is created and no schema is migrated.

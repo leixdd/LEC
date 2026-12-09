@@ -288,23 +288,84 @@ impl Account {
 
 /// `$LOCAL_EMAIL_CLIENT_CONFIG`, or `accounts.json` in the app's config folder
 /// (`~/Library/Application Support/local-email-client` on macOS,
-/// `$XDG_CONFIG_HOME/local-email-client` or `~/.config/local-email-client` on Linux).
+/// `$XDG_CONFIG_HOME/local-email-client` or `~/.config/local-email-client` on Linux,
+/// `%APPDATA%\local-email-client` on Windows).
 pub fn config_path() -> PathBuf {
     if let Some(p) = std::env::var_os("LOCAL_EMAIL_CLIENT_CONFIG") {
         return p.into();
     }
-    app_dir("XDG_CONFIG_HOME", ".config").join("accounts.json")
+    app_dir(AppFolder::Config).join("accounts.json")
 }
 
-/// The app's folder: `~/Library/Application Support/local-email-client` on macOS; elsewhere
-/// `local-email-client` under `$<xdg_var>`, or under `~/<fallback>` when that is unset or not
-/// absolute (the XDG Base Directory rules).
-pub fn app_dir(xdg_var: &str, fallback: &str) -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    if cfg!(target_os = "macos") {
-        return home.join("Library/Application Support/local-email-client");
+/// Which of the app's folders [`app_dir`] names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AppFolder {
+    /// Settings (`accounts.json`): `$XDG_CONFIG_HOME` on Linux, the roaming `%APPDATA%` on Windows.
+    Config,
+    /// The mail database: `$XDG_DATA_HOME` on Linux, the machine-local `%LOCALAPPDATA%` on Windows.
+    Data,
+}
+
+/// The app's folder: `~/Library/Application Support/local-email-client` on macOS (both kinds);
+/// on Windows `local-email-client` under `%APPDATA%` (config) or `%LOCALAPPDATA%` (data), or
+/// the same Known Folder when the variable is unset or not absolute; elsewhere
+/// `local-email-client` under `$XDG_CONFIG_HOME` / `$XDG_DATA_HOME`, or under `~/.config` /
+/// `~/.local/share` when that is unset or not absolute (the XDG Base Directory rules).
+pub fn app_dir(kind: AppFolder) -> PathBuf {
+    #[cfg(windows)]
+    {
+        windows_app_dir(kind)
     }
-    xdg_dir(&home, std::env::var_os(xdg_var).map(PathBuf::from), fallback)
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        if cfg!(target_os = "macos") {
+            return home.join("Library/Application Support/local-email-client");
+        }
+        let (xdg_var, fallback) = match kind {
+            AppFolder::Config => ("XDG_CONFIG_HOME", ".config"),
+            AppFolder::Data => ("XDG_DATA_HOME", ".local/share"),
+        };
+        xdg_dir(&home, std::env::var_os(xdg_var).map(PathBuf::from), fallback)
+    }
+}
+
+/// `local-email-client` under `%APPDATA%` / `%LOCALAPPDATA%` when absolute, else under the
+/// Known Folder they normally name (`FOLDERID_RoamingAppData` / `FOLDERID_LocalAppData`).
+/// Never relative: with neither, there is nowhere safe to keep mail, so it panics.
+#[cfg(windows)]
+fn windows_app_dir(kind: AppFolder) -> PathBuf {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData};
+    let (var, id) = match kind {
+        AppFolder::Config => ("APPDATA", &FOLDERID_RoamingAppData),
+        AppFolder::Data => ("LOCALAPPDATA", &FOLDERID_LocalAppData),
+    };
+    let base = std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).or_else(|| known_folder(id));
+    match base {
+        Some(base) => base.join("local-email-client"),
+        None => panic!("Could not find the {var} folder: neither %{var}% nor the Known Folder is set"),
+    }
+}
+
+/// The path of a Known Folder (`SHGetKnownFolderPath`), when it is absolute.
+#[cfg(windows)]
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+    let mut p: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `id` is a valid GUID and `p` receives a CoTaskMemAlloc'd, NUL-terminated string
+    // (or null), which is freed below in every case.
+    let hr = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) };
+    let path = (hr >= 0 && !p.is_null()).then(|| {
+        // SAFETY: on success `p` points at a NUL-terminated UTF-16 string.
+        let len = unsafe { (0..).take_while(|&i| *p.add(i) != 0).count() };
+        // SAFETY: `len` u16s before the NUL are readable.
+        PathBuf::from(std::ffi::OsString::from_wide(unsafe { std::slice::from_raw_parts(p, len) }))
+    });
+    // SAFETY: `p` came from SHGetKnownFolderPath (CoTaskMemFree accepts null).
+    unsafe { CoTaskMemFree(p as *const std::ffi::c_void) };
+    path.filter(|p| p.is_absolute())
 }
 
 /// `local-email-client` under `xdg` when it is absolute, else under `home/fallback`.
@@ -994,12 +1055,15 @@ mod tests {
 
     #[test]
     fn xdg_dir_uses_an_absolute_variable_or_the_home_fallback() {
-        let home = Path::new("/home/me");
-        assert_eq!(xdg_dir(home, Some("/x/data".into()), ".local/share"), Path::new("/x/data/local-email-client"));
-        assert_eq!(xdg_dir(home, None, ".local/share"), Path::new("/home/me/.local/share/local-email-client"));
+        // An absolute root on this OS (`/x` is not absolute on Windows).
+        let root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
+        let home = root.join("home/me");
+        let data = root.join("x/data");
+        assert_eq!(xdg_dir(&home, Some(data.clone()), ".local/share"), data.join("local-email-client"));
+        assert_eq!(xdg_dir(&home, None, ".local/share"), home.join(".local/share/local-email-client"));
         // A relative or empty value is ignored, as the XDG Base Directory spec says.
-        assert_eq!(xdg_dir(home, Some("rel".into()), ".config"), Path::new("/home/me/.config/local-email-client"));
-        assert_eq!(xdg_dir(home, Some("".into()), ".config"), Path::new("/home/me/.config/local-email-client"));
+        assert_eq!(xdg_dir(&home, Some("rel".into()), ".config"), home.join(".config/local-email-client"));
+        assert_eq!(xdg_dir(&home, Some("".into()), ".config"), home.join(".config/local-email-client"));
     }
 
     #[test]
