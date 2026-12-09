@@ -5,7 +5,17 @@
 //! dot: trusting `example.com` trusts `cdn.example.com` and `a.b.example.com`, but not
 //! `notexample.com` or the parent `com`. IP addresses match only exactly. Redirects are followed
 //! only to hosts trusted by the same rule.
-
+//!
+//! A public suffix can never be trusted: any entry of the Public Suffix List (ICANN and
+//! private sections, wildcard and exception rules applied), such as `co.uk`, `com.au`,
+//! `github.io` or `s3.amazonaws.com`. Each name registered under one is a separate site, so
+//! trusting the suffix would trust all of them. [`add_host`] refuses it, a stored one trusts
+//! nothing and [`load_trusted`] drops it, the same as a single-label name. The trade-off: a whole
+//! hosting platform cannot be trusted at once; trust `user.github.io` instead. For the same
+//! reason a subdomain match never crosses a public suffix: `kawasaki.jp` is registrable, but
+//! `x.kawasaki.jp` is a suffix (`*.kawasaki.jp`), so trusting `kawasaki.jp` does not trust
+//! `site.x.kawasaki.jp`. The list is the `psl` crate's, compiled in; there is no fetch at run
+//! time (see `Cargo.toml` for how it is updated).
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -42,19 +52,44 @@ fn is_ip(h: &str) -> bool {
     h.starts_with('[') || h.split('.').all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The length of `h`'s public suffix: its longest Public Suffix List match, or its last label
+/// when no rule matches.
+fn suffix_len(h: &str) -> usize {
+    psl::suffix(h.as_bytes()).map_or(0, |s| s.trim().as_bytes().len())
+}
+
+/// Whether `host` is itself a public suffix (an entry of the Public Suffix List, either
+/// section), which can never be trusted. IP addresses and non-hosts are not.
+pub fn is_public_suffix(host: &str) -> bool {
+    let Some(h) = normalize_host(host) else { return false };
+    !is_ip(&h) && psl::suffix(h.as_bytes()).is_some_and(|s| s.is_known() && s.trim().as_bytes() == h.as_bytes())
+}
+
+/// `host` as it can be stored on the allowlist: normalized, and not a public suffix.
+fn trustable(host: &str) -> Option<String> {
+    normalize_host(host).filter(|h| !is_public_suffix(h))
+}
+
 /// Whether `host` is trusted by `list`: an entry equal to it, or one it is a subdomain of
-/// (see the module docs).
+/// below its public suffix (see the module docs).
 pub fn is_trusted(host: &str, list: &[String]) -> bool {
     let Some(h) = normalize_host(host) else { return false };
-    // An entry that is not a valid host (a hand-edited single label like `com`) trusts nothing.
-    list.iter().filter(|t| normalize_host(t).as_deref() == Some(t.as_str())).any(|t| *t == h || !is_ip(&h) && !is_ip(t) && h.len() > t.len() && h.ends_with(t.as_str()) && h.as_bytes()[h.len() - t.len() - 1] == b'.')
+    let suffix = if is_ip(&h) { 0 } else { suffix_len(&h) };
+    // An entry that cannot be trusted (a hand-edited single label like `com`, or a public
+    // suffix like `co.uk`) trusts nothing.
+    list.iter().filter(|t| trustable(t).as_deref() == Some(t.as_str())).any(|t| {
+        *t == h
+            || !is_ip(&h) && !is_ip(t) && h.len() > t.len() && h.ends_with(t.as_str()) && h.as_bytes()[h.len() - t.len() - 1] == b'.'
+                // The entry is longer than the host's public suffix: the match stays inside one site.
+                && t.len() > suffix
+    })
 }
 
 /// The allowlist saved in the database, sorted. Missing or unreadable is empty.
 pub fn load_trusted(conn: &Connection) -> db::Result<Vec<String>> {
     let raw = db::get_setting(conn, TRUSTED_KEY)?;
     let list: Vec<String> = raw.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
-    let mut list: Vec<String> = list.iter().filter_map(|h| normalize_host(h)).collect();
+    let mut list: Vec<String> = list.iter().filter_map(|h| trustable(h)).collect();
     list.sort();
     list.dedup();
     Ok(list)
@@ -64,10 +99,10 @@ pub fn save_trusted(conn: &Connection, list: &[String]) -> db::Result<()> {
     db::set_setting(conn, TRUSTED_KEY, &serde_json::to_string(list).unwrap_or_else(|_| "[]".into()))
 }
 
-/// Adds `host` to `list` (kept sorted, no duplicates). False when it was already there or is
-/// not a host.
+/// Adds `host` to `list` (kept sorted, no duplicates). False when it was already there, is
+/// not a host, or is a public suffix.
 pub fn add_host(list: &mut Vec<String>, host: &str) -> bool {
-    let Some(h) = normalize_host(host) else { return false };
+    let Some(h) = trustable(host) else { return false };
     if list.contains(&h) {
         return false;
     }
@@ -353,5 +388,86 @@ mod tests {
         assert!(remove_host(&mut list, "IMAGES.EXAMPLE.COM"));
         assert!(list.is_empty());
         assert!(!remove_host(&mut list, "images.example.com"));
+    }
+
+    /// Public suffixes from both sections of the list, with wildcard and exception rules and an
+    /// IDN suffix in its ASCII (punycode) form.
+    const SUFFIXES: [&str; 12] = [
+        "co.uk", "com.au", "github.io", // the issue's examples (ICANN, ICANN, private)
+        "s3.amazonaws.com", "blogspot.com", "herokuapp.com", // private section
+        "ac.jp", "gov.br", // ICANN section
+        "anything.ck", "x.kawasaki.jp", // wildcard rules `*.ck`, `*.kawasaki.jp`
+        "xn--55qx5d.cn", // 公司.cn
+        "CO.UK.", // case and a trailing dot are ignored
+    ];
+
+    #[test]
+    fn public_suffixes_are_refused_and_trust_nothing_when_stored() {
+        for suffix in SUFFIXES {
+            assert!(is_public_suffix(suffix), "{suffix} is a public suffix");
+            let mut list = Vec::new();
+            assert!(!add_host(&mut list, suffix), "{suffix} cannot be trusted");
+            assert!(list.is_empty());
+            // A stored entry (hand-edited, or saved before this rule) trusts neither itself nor
+            // anything under it.
+            let stored = vec![normalize_host(suffix).unwrap()];
+            assert!(!is_trusted(suffix, &stored), "{suffix}");
+            assert!(!is_trusted(&format!("example.{suffix}"), &stored), "{suffix}");
+            assert!(!is_trusted(&format!("cdn.example.{suffix}"), &stored), "{suffix}");
+        }
+    }
+
+    #[test]
+    fn registrable_domains_under_a_public_suffix_can_be_trusted_with_their_subdomains() {
+        for (domain, sub) in [
+            ("example.co.uk", "cdn.example.co.uk"),
+            ("user.github.io", "img.user.github.io"),
+            ("shop.com.au", "a.b.shop.com.au"),
+            ("bucket.s3.amazonaws.com", "x.bucket.s3.amazonaws.com"),
+            ("www.ck", "img.www.ck"), // the exception `!www.ck`
+            ("city.kawasaki.jp", "img.city.kawasaki.jp"), // the exception `!city.kawasaki.jp`
+            ("example.com", "cdn.example.com"),
+        ] {
+            assert!(!is_public_suffix(domain), "{domain}");
+            let mut list = Vec::new();
+            assert!(add_host(&mut list, domain), "{domain} can be trusted");
+            assert!(is_trusted(domain, &list));
+            assert!(is_trusted(sub, &list), "{sub} is a subdomain of {domain}");
+            assert!(!is_trusted(&domain[domain.find('.').unwrap() + 1..], &list), "the parent of {domain} is not trusted");
+            assert!(!is_trusted(&format!("other{domain}"), &list), "a lookalike of {domain} is not trusted");
+        }
+        // A sibling site under the same suffix is a different site.
+        let list = vec!["user.github.io".to_string()];
+        assert!(!is_trusted("other.github.io", &list));
+    }
+
+    #[test]
+    fn a_subdomain_match_never_crosses_a_public_suffix() {
+        // `kawasaki.jp` is registrable (only `*.kawasaki.jp` is listed), but each `x.kawasaki.jp`
+        // is a suffix of its own: trusting `kawasaki.jp` must not trust the sites under them.
+        assert!(!is_public_suffix("kawasaki.jp"));
+        let mut list = Vec::new();
+        assert!(add_host(&mut list, "kawasaki.jp"));
+        assert!(is_trusted("kawasaki.jp", &list));
+        assert!(!is_trusted("x.kawasaki.jp", &list), "a public suffix under it");
+        assert!(!is_trusted("site.x.kawasaki.jp", &list), "a site under that suffix");
+        assert!(!is_trusted("city.kawasaki.jp", &list), "an exception is its own registrable domain");
+    }
+
+    #[test]
+    fn non_suffixes_keep_their_existing_rules() {
+        // IPs are never public suffixes and match only exactly; single labels stay refused.
+        assert!(!is_public_suffix("10.0.0.1"));
+        assert!(!is_public_suffix("[2001:db8::1]"));
+        assert!(!is_public_suffix("com"), "single labels are refused by normalize_host first");
+        let mut list = Vec::new();
+        assert!(add_host(&mut list, "10.0.0.1"));
+        assert!(add_host(&mut list, "[2001:db8::1]"));
+        assert!(!add_host(&mut list, "com"));
+        assert!(is_trusted("10.0.0.1", &list));
+        assert!(!is_trusted("1.10.0.0.1", &list));
+        // A host under an unlisted top-level domain is trustable, with its subdomains.
+        assert!(add_host(&mut list, "mail.internal"));
+        assert!(is_trusted("img.mail.internal", &list));
     }
 }

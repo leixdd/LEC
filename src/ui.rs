@@ -2368,6 +2368,23 @@ const NEWSLETTER_HTML: &str = r##"<!DOCTYPE html><html><head><style>p { color: r
 
 /// An HTML newsletter with an inline logo and blocked remote images, opened.
 fn scene_html_mail(s: &mut State) {
+    html_mail_scene(s, NEWSLETTER_HTML);
+}
+
+/// A newsletter whose images come from a public suffix (`s3.amazonaws.com`, path-style
+/// buckets) and from a site under one (`user.github.io`): the banner offers Trust for the site
+/// only.
+const SHARED_HOSTS_HTML: &str = r##"<!DOCTYPE html><html><body><h1>Your order has shipped</h1>
+<img src="https://s3.amazonaws.com/shop-bucket/banner.png" alt="Autumn sale banner" width="600" height="200">
+<img src="https://user.github.io/logo.png" alt="Logo" width="120" height="40">
+</body></html>"##;
+
+fn scene_html_mail_shared(s: &mut State) {
+    html_mail_scene(s, SHARED_HOSTS_HTML);
+}
+
+/// Opens a newsletter with `html` as its body, plus the inline logo.
+fn html_mail_scene(s: &mut State, html: &str) {
     scene_empty(s);
     let folder = std::env::temp_dir().join("lec-html-mail-scene");
     let _ = std::fs::remove_dir_all(&folder);
@@ -2377,7 +2394,7 @@ fn scene_html_mail(s: &mut State) {
 Content-Type: multipart/related; boundary=\"R\"\r\n\r\n--R\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{}\r\n--R\r\nContent-Type: image/png\r\n\
 Content-ID: <logo@demo>\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: inline\r\n\r\n{LOGO_PNG}\r\n--R--\r\n",
         rfc822(now - 600),
-        NEWSLETTER_HTML.replace('\n', "\r\n")
+        html.replace('\n', "\r\n")
     );
     let Some(conn) = &s.db else { return };
     let res = (|| -> db::Result<()> {
@@ -2598,6 +2615,7 @@ const SCENES: &[Scene] = &[
     ("html-mail-plain", scene_html_mail_plain),
     ("html-mail-huge", scene_html_mail_huge),
     ("html-mail-trusted", scene_html_mail_trusted),
+    ("html-mail-shared", scene_html_mail_shared),
     ("settings-images", scene_settings_images),
     ("ja-html-mail", scene_ja_html_mail),
     ("compose", scene_compose),
@@ -3187,6 +3205,36 @@ mod tests {
         s.trust_host("example.net");
         assert!(s.blocked_hosts().is_empty(), "every host is a subdomain of a trusted one: no banner");
         assert_eq!(s.trusted, ["example.com", "example.net"]);
+    }
+
+    /// A public suffix (`s3.amazonaws.com`) stays blocked: trusting it does nothing, and one
+    /// stored in the database is dropped on load. A site under one (`user.github.io`) can be
+    /// trusted as usual, without trusting its siblings.
+    #[test]
+    fn public_suffix_hosts_stay_blocked_and_sites_under_them_can_be_trusted() {
+        let mut s = State::new(db::memory_location(), None);
+        scene_html_mail_shared(&mut s);
+        assert_eq!(s.blocked_hosts(), ["s3.amazonaws.com", "user.github.io"]);
+        s.trust_host("s3.amazonaws.com");
+        assert!(s.trusted.is_empty(), "a public suffix is never added");
+        assert_eq!(s.blocked_hosts(), ["s3.amazonaws.com", "user.github.io"]);
+        s.trust_host("user.github.io");
+        assert_eq!(s.trusted, ["user.github.io"]);
+        assert_eq!(s.blocked_hosts(), ["s3.amazonaws.com"]);
+        assert!(!remote::is_trusted("other.github.io", &s.trusted), "a sibling site is not trusted");
+
+        // Entries saved before this rule (or edited by hand) are dropped when the list is read.
+        let dir = std::env::temp_dir().join(format!("lec-html-suffix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mail.db").to_string_lossy().into_owned();
+        {
+            let s = State::new(file.clone(), None);
+            let stored = ["github.io", "co.uk", "s3.amazonaws.com", "example.co.uk"].map(String::from);
+            remote::save_trusted(s.db.as_ref().unwrap(), &stored).unwrap();
+        }
+        let again = State::new(file, None);
+        assert_eq!(again.trusted, ["example.co.uk"]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// HTML over the size cap is never parsed: the reader shows the plain text with a note.

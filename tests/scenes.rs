@@ -351,6 +351,25 @@ fn html_mail_shows_formatted_with_the_blocked_images_banner() {
     assert_eq!(name_states(&tree, "images-banner").0, "外部画像をブロックしました");
 }
 
+/// A public suffix in the banner is listed with the reason it can't be trusted and no Trust
+/// button; a site under one keeps its button.
+#[test]
+fn public_suffix_hosts_are_listed_without_a_trust_button() {
+    let (tree, stderr) = render("html-mail-shared", 1280, 800);
+    assert!(!stderr.contains("0 pt tall"), "a scroll viewport collapsed:\n{stderr}");
+    let win = [0.0, 0.0, 1280.0, 800.0];
+    assert!(find(&tree, "blocked-host-s3.amazonaws.com").is_some(), "the suffix host is listed as blocked");
+    assert!(find(&tree, "btn-trust-s3.amazonaws.com").is_none(), "no Trust button for a public suffix");
+    let why = find(&tree, "blocked-shared-s3.amazonaws.com").expect("the reason it can't be trusted");
+    assert!(why.to_string().contains("Shared by many sites, can't be trusted"), "{why}");
+    let r = rect(why);
+    assert!(r[2] > 0.0 && inside(r, win), "reason {r:?} is not in the window");
+    let n = find(&tree, "btn-trust-user.github.io").expect("a Trust button for user.github.io");
+    let actions: Vec<&str> = n["actions"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    assert!(actions.contains(&"click"), "user.github.io's Trust button cannot be pressed: {actions:?}");
+    assert!(find(&tree, "blocked-shared-user.github.io").is_none());
+}
+
 /// Settings › Images lists the trusted domains, each with a Remove button inside the dialog.
 #[test]
 fn settings_images_lists_trusted_domains() {
