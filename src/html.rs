@@ -168,6 +168,50 @@ impl Doc {
         self.images().into_iter().filter_map(|i| if let ImageSrc::Cid(c) = &i.src { Some(c.as_str()) } else { None }).collect()
     }
 
+    /// A readable plain-text version: blocks separated by blank lines, list items on their
+    /// own lines with a bullet or number, quotes prefixed `> `, table cells joined by ` | `
+    /// one row per line, images as `[alt]`. Hidden content was already dropped by [`parse`].
+    pub fn to_text(&self) -> String {
+        fn one_line(blocks: &[Block]) -> String {
+            text_of(blocks).split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        fn indent(s: &str, first: &str, rest: &str) -> String {
+            s.lines().enumerate().map(|(i, l)| format!("{}{l}", if i == 0 { first } else { rest })).collect::<Vec<_>>().join("\n")
+        }
+        fn block(b: &Block) -> Option<String> {
+            Some(match b {
+                Block::Text(t) => t.text.clone(),
+                Block::Rule => "---".into(),
+                Block::Image(i) if !i.alt.is_empty() => format!("[{}]", i.alt),
+                Block::Image(_) => return None,
+                Block::Quote(bs) => text_of(bs).lines().map(|l| if l.is_empty() { ">".to_string() } else { format!("> {l}") }).collect::<Vec<_>>().join("\n"),
+                Block::Boxed { blocks, .. } => text_of(blocks),
+                Block::List { ordered, start, items } => items
+                    .iter()
+                    .enumerate()
+                    .map(|(n, it)| {
+                        let mark = if *ordered { format!("{}. ", start + n as i64) } else { "• ".into() };
+                        let pad = " ".repeat(mark.chars().count());
+                        let body = it.iter().filter_map(block).collect::<Vec<_>>().join("\n");
+                        indent(&body, &mark, &pad)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Block::Table { rows, .. } => rows
+                    .iter()
+                    .map(|r| r.iter().map(|c| one_line(&c.blocks)).filter(|c| !c.is_empty()).collect::<Vec<_>>().join(" | "))
+                    .filter(|r| !r.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            })
+            .filter(|s| !s.trim().is_empty())
+        }
+        fn text_of(blocks: &[Block]) -> String {
+            blocks.iter().filter_map(block).collect::<Vec<_>>().join("\n\n")
+        }
+        text_of(&self.blocks)
+    }
+
     /// All the text, paragraphs joined by newlines (for tests and debugging).
     pub fn plain(&self) -> String {
         fn walk(blocks: &[Block], out: &mut Vec<String>) {
@@ -194,6 +238,8 @@ impl Doc {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Parts {
     pub html: String,
+    /// The message also has a `text/plain` body (else its plain-text view comes from the HTML).
+    pub has_text: bool,
     /// Content-ID (without `<>`) → decoded bytes, for non-text parts.
     pub cids: Vec<(String, Vec<u8>)>,
 }
@@ -231,7 +277,8 @@ pub fn extract(raw: &[u8]) -> Option<Parts> {
                 }
             })
             .collect();
-        Some(Parts { html: crate::derive::decode_jis(html).into_owned(), cids })
+        let has_text = m.text_body.iter().any(|&id| matches!(m.parts.get(id as usize).map(|p| &p.body), Some(PartType::Text(_))));
+        Some(Parts { html: crate::derive::decode_jis(html).into_owned(), has_text, cids })
     })
 }
 

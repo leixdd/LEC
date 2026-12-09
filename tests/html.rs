@@ -313,3 +313,23 @@ fn the_trusted_host_list_persists_in_the_database() {
     drop(conn);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn the_plain_text_version_keeps_breaks_and_drops_hidden_content() {
+    let d = html::parse(
+        r##"<div style="display:none">Preheader you never see</div><h1>Order shipped</h1><p>Hello <b>Lei</b>,<br>thanks.</p>
+        <ul><li>Tea set, qty 1</li><li>Mugs, qty <b>2</b></li></ul><ol start="3"><li>three</li></ol>
+        <table border="1"><tr><th>Item</th><th>Price</th></tr><tr><td>Tea set</td><td>¥4,800</td></tr></table>
+        <blockquote><p>quoted</p><p>twice</p></blockquote><img src="cid:x" alt="Logo"><hr><p>end</p>"##,
+    );
+    assert_eq!(
+        d.to_text(),
+        "Order shipped\n\nHello Lei,\nthanks.\n\n• Tea set, qty 1\n• Mugs, qty 2\n\n3. three\n\nItem | Price\nTea set | ¥4,800\n\n> quoted\n>\n> twice\n\n[Logo]\n\n---\n\nend"
+    );
+}
+
+#[test]
+fn html_only_mail_has_no_text_part_and_multipart_alternative_has_one() {
+    assert!(!html::extract(HTML_ONLY).unwrap().has_text);
+    assert!(html::extract(MULTIPART).unwrap().has_text);
+}

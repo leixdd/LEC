@@ -505,7 +505,10 @@ fn reader(s: &State, p: &Pal) -> El {
             }
             content = content.child(body::html_body(s, hv));
         }
-        None => content = content.child(text(d.body.clone()).key("reader-body").font(READ).color(p.text).wrap().w_full()),
+        None => {
+            let body = s.html_view().and_then(|h| h.plain.clone()).unwrap_or_else(|| d.body.clone());
+            content = content.child(text(body).key("reader-body").font(READ).color(p.text).wrap().w_full());
+        }
     }
 
     pane.child(toolbar)

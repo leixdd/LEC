@@ -134,13 +134,13 @@ impl Render<'_> {
             ImageSrc::Cid(_) | ImageSrc::Data(_) => self.hv.inline.get(&img.id),
             ImageSrc::Remote { url, host } if remote::is_trusted(host, &self.s.trusted) => match self.s.remote.get(url) {
                 Some(RemoteImg::Ready(i)) => Some(i),
-                Some(RemoteImg::Loading) => return placeholder(img, tr("Loading image…")),
+                Some(RemoteImg::Loading) => return placeholder(img, "…", tr("Loading image…")),
                 _ => None,
             },
-            ImageSrc::Remote { .. } => return placeholder(img, tr("Image blocked")),
-            ImageSrc::Unsupported => None,
+            ImageSrc::Remote { .. } => return placeholder(img, "⊘", tr("Image blocked")),
+            ImageSrc::Unsupported => return placeholder(img, "⚠", tr("Image unavailable")),
         };
-        let Some(i) = shown.filter(|i| i.error().is_none()) else { return placeholder(img, tr("Image unavailable")) };
+        let Some(i) = shown.filter(|i| i.error().is_none()) else { return placeholder(img, "⚠", tr("Image failed to load")) };
         // Its size: the attributes, else its own pixels (once decoded).
         let natural = i.size().map(|[w, h]| [w as f32, h as f32]);
         let w = img.width.or(natural.map(|n| n[0]));
@@ -181,13 +181,18 @@ impl Justify for El {
     }
 }
 
-/// A stand-in for an image not shown: its alt text (or `why`) in a quiet box, sized like the
-/// image when its size is known (at most 120 pt tall).
-fn placeholder(img: &Image, why: &str) -> El {
-    let label = if img.alt.is_empty() { why.to_string() } else { img.alt.clone() };
-    let mut b = el().key(format!("html-image-{}", img.id)).role("img").label(label.clone()).px(8.0).py(4.0).radius(4.0)
+/// A stand-in for an image not shown: a mark and `why` (blocked, failed, loading), then its
+/// alt text, in a quiet box sized like the image when its size is known (at most 120 pt tall).
+fn placeholder(img: &Image, mark: &str, why: &str) -> El {
+    let label = if img.alt.is_empty() { why.to_string() } else { format!("{why}: {}", img.alt) };
+    let mut line = row().gap(6.0).items_center().min_w(0.0)
+        .child(text(format!("{mark} {why}")).font(TextStyle::new(12.0, 650.0)).color(rgb(MUTED)));
+    if !img.alt.is_empty() {
+        line = line.child(text(img.alt.clone()).font(TextStyle::new(12.0, 400.0)).color(rgb(MUTED)).min_w(0.0).truncate());
+    }
+    let mut b = el().key(format!("html-image-{}", img.id)).role("img").label(label).px(8.0).py(4.0).radius(4.0)
         .fill(rgb(SOFT)).border(1.0, rgb(LINE)).center()
-        .child(text(label).font(TextStyle::new(12.0, 400.0)).color(rgb(MUTED)).truncate());
+        .child(line);
     if let Some(w) = img.width {
         b = b.w_full().max_w(w.max(40.0));
     }

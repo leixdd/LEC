@@ -441,6 +441,10 @@ pub struct HtmlView {
     hosts: Vec<String>,
     /// Inline images by [`html::Image::id`].
     inline: HashMap<usize, rune::Image>,
+    /// The reader's plain-text view when the message has no `text/plain` part (made from the
+    /// HTML, so paragraphs, list items and table rows keep their breaks). List previews and
+    /// search keep mail-parser's conversion.
+    plain: Option<String>,
 }
 
 /// A remote image, by URL, cached for the session.
@@ -840,8 +844,10 @@ impl State {
     /// its remote images from trusted hosts.
     fn build_html(&mut self) {
         self.html = self.open.as_ref().and_then(|d| {
-            let doc = html::parse(&d.html.as_ref()?.html);
-            Some(HtmlView { id: d.row.id, hosts: doc.remote_hosts(), doc, inline: HashMap::new() })
+            let parts = d.html.as_ref()?;
+            let doc = html::parse(&parts.html);
+            let plain = (!parts.has_text).then(|| doc.to_text());
+            Some(HtmlView { id: d.row.id, hosts: doc.remote_hosts(), doc, inline: HashMap::new(), plain })
         });
         self.load_inline();
         self.fetch_trusted();
@@ -2906,7 +2912,6 @@ mod tests {
         assert_eq!((cfg.email.as_str(), cfg.username.as_str(), cfg.host.as_str(), cfg.smtp_host.as_str()), ("new@gmail.com", "new@gmail.com", "imap.gmail.com", "smtp.gmail.com"));
     }
 
-    /// Applying any scene to a state on a real database file leaves the file's rows alone.
     #[test]
     fn html_mail_blocks_untrusted_hosts_and_trusting_one_is_saved() {
         let dir = std::env::temp_dir().join(format!("lec-html-state-{}", std::process::id()));
@@ -2987,6 +2992,18 @@ mod tests {
     }
 
     #[test]
+    fn html_only_mail_reads_as_plain_text_from_its_html() {
+        let mut s = State::new(db::memory_location(), None);
+        scene_html_mail_plain(&mut s);
+        let plain = s.html_view().and_then(|h| h.plain.clone()).expect("HTML-only mail has a plain view from its HTML");
+        assert!(plain.contains("• Tea set, qty 1\n• Mugs, qty 2"), "{plain}");
+        assert!(plain.contains("Item | Price\nTea set | ¥4,800"), "{plain}");
+        assert!(!plain.contains("Preheader you never see"), "{plain}");
+        // The list preview keeps mail-parser's conversion.
+        assert!(s.rows[0].preview.contains("Preheader you never see"));
+    }
+
+    #[test]
     fn plain_text_mail_has_no_html_view() {
         let (mut s, dir) = offline_state("plain-no-html");
         let folder = dir.join("mail");
@@ -3006,6 +3023,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Applying any scene to a state on a real database file leaves the file's rows alone.
     #[test]
     fn scenes_never_touch_a_file_database() {
         let dir = std::env::temp_dir().join(format!("lec-scene-test-{}", std::process::id()));

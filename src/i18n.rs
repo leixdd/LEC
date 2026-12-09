@@ -547,6 +547,7 @@ pub const JA: &[(&str, &str)] = &[
     ("Loading image…", "画像を読み込み中…"),
     ("Image blocked", "画像をブロックしました"),
     ("Image unavailable", "画像を表示できません"),
+    ("Image failed to load", "画像を読み込めませんでした"),
     ("Remote images in HTML mail are blocked unless their domain is trusted, so senders cannot tell when you open a message. Images sent inside the message always show.", "HTML メールの外部画像は、ドメインを信頼するまでブロックされます。これにより、送信者はメッセージが開かれたことを知ることができません。メッセージに含まれる画像は常に表示されます。"),
     ("TRUSTED DOMAINS", "信頼済みのドメイン"),
     ("No trusted domains yet. Trust one from the banner above a message's blocked images.", "信頼済みのドメインはまだありません。メッセージのブロックされた画像の上に表示されるバナーから信頼できます。"),
