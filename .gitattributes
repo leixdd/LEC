@@ -1,0 +1,6 @@
+# Byte-exact test data: mail and POP3 transcripts keep the line endings they were written with
+# (CRLF in uidl.txt and retr_dot_stuffed.txt), whatever core.autocrlf says.
+tests/fixtures/** -text
+# Run by bash (Git Bash on Windows too), which does not accept CR line endings.
+*.sh text eol=lf
+packaging/arch/PKGBUILD text eol=lf
