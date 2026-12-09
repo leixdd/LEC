@@ -538,6 +538,8 @@ pub struct State {
     images: Option<rune::ImageCache>,
     /// The open message's HTML body, when it has one.
     html: Option<HtmlView>,
+    /// The message whose HTML body is being converted on a background task.
+    html_loading: Option<i64>,
     /// The reader shows HTML mail formatted (else its plain-text version).
     show_html: bool,
     /// Hosts whose remote images load (Settings › Images), sorted.
@@ -617,6 +619,7 @@ impl State {
             lang_seen: std::cell::Cell::new(None),
             images: None,
             html: None,
+            html_loading: None,
             show_html: true,
             trusted: Vec::new(),
             remote: HashMap::new(),
@@ -842,13 +845,41 @@ impl State {
 
     /// Converts the open message's HTML body, decodes its inline images and starts fetching
     /// its remote images from trusted hosts.
+    ///
+    /// The conversion runs on a background task, so no message, however hostile its HTML, can
+    /// stall the UI; the reader shows "Loading message…" meanwhile. Headless runs (tests,
+    /// scenes) convert inline.
     fn build_html(&mut self) {
-        self.html = self.open.as_ref().and_then(|d| {
-            let parts = d.html.as_ref()?;
-            let doc = html::parse(&parts.html);
-            let plain = (!parts.has_text).then(|| doc.to_text());
-            Some(HtmlView { id: d.row.id, hosts: doc.remote_hosts(), doc, inline: HashMap::new(), plain })
-        });
+        self.html = None;
+        self.html_loading = None;
+        let Some((id, src, has_text)) = self.open.as_ref().and_then(|d| d.html.as_ref().map(|p| (d.row.id, p.html.clone(), p.has_text))) else { return };
+        fn convert(src: &str, has_text: bool) -> (html::Doc, Option<String>) {
+            let doc = html::parse(src);
+            let plain = (!has_text).then(|| doc.to_text());
+            (doc, plain)
+        }
+        if let Some(h) = self.handle.clone().filter(|_| !rune::is_headless() && !self.scene) {
+            let task_src = src.clone();
+            let spawned = rune::task::spawn("html", move || {
+                let (doc, plain) = convert(&task_src, has_text);
+                h.update(move |s, _| s.html_ready(id, doc, plain));
+            });
+            if spawned.is_ok() {
+                self.html_loading = Some(id);
+                return;
+            }
+        }
+        let (doc, plain) = convert(&src, has_text);
+        self.html_ready(id, doc, plain);
+    }
+
+    /// Shows a converted HTML body, if message `id` is still the open one.
+    fn html_ready(&mut self, id: i64, doc: html::Doc, plain: Option<String>) {
+        if self.open.as_ref().map(|d| d.row.id) != Some(id) {
+            return;
+        }
+        self.html_loading = None;
+        self.html = Some(HtmlView { id, hosts: doc.remote_hosts(), doc, inline: HashMap::new(), plain });
         self.load_inline();
         self.fetch_trusted();
     }
@@ -2007,6 +2038,7 @@ fn scene_empty(s: &mut State) {
     s.trusted.clear();
     s.remote.clear();
     s.html = None;
+    s.html_loading = None;
     s.show_html = true;
     s.reload_accounts();
     s.selected = None;

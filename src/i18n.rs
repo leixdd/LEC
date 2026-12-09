@@ -545,6 +545,7 @@ pub const JA: &[(&str, &str)] = &[
     ("Trust", "信頼する"),
     ("Always load images from {host}", "{host} の画像を常に読み込む"),
     ("Loading image…", "画像を読み込み中…"),
+    ("Loading message…", "メッセージを読み込み中…"),
     ("Image blocked", "画像をブロックしました"),
     ("Image unavailable", "画像を表示できません"),
     ("Image failed to load", "画像を読み込めませんでした"),

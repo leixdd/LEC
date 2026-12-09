@@ -28,10 +28,12 @@ const DEADLINE: Duration = Duration::from_secs(30);
 /// Longest response head accepted.
 const HEAD_LIMIT: usize = 64 * 1024;
 
-/// A host as stored and compared: trimmed, lowercase, without a trailing dot.
+/// A host as stored and compared: trimmed, lowercase, without a trailing dot. Single-label
+/// names (`com`, `localhost`) are refused: they can never be trusted.
 pub fn normalize_host(h: &str) -> Option<String> {
     let h = h.trim().trim_end_matches('.').to_ascii_lowercase();
-    let ok = !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || "-._[]:".contains(c));
+    let labels_ok = h.starts_with('[') || h.contains('.') && h.split('.').all(|l| !l.is_empty());
+    let ok = labels_ok && h.chars().all(|c| c.is_ascii_alphanumeric() || "-._[]:".contains(c));
     ok.then_some(h)
 }
 
@@ -44,7 +46,8 @@ fn is_ip(h: &str) -> bool {
 /// (see the module docs).
 pub fn is_trusted(host: &str, list: &[String]) -> bool {
     let Some(h) = normalize_host(host) else { return false };
-    list.iter().any(|t| *t == h || !is_ip(&h) && !is_ip(t) && h.len() > t.len() && h.ends_with(t.as_str()) && h.as_bytes()[h.len() - t.len() - 1] == b'.')
+    // An entry that is not a valid host (a hand-edited single label like `com`) trusts nothing.
+    list.iter().filter(|t| normalize_host(t).as_deref() == Some(t.as_str())).any(|t| *t == h || !is_ip(&h) && !is_ip(t) && h.len() > t.len() && h.ends_with(t.as_str()) && h.as_bytes()[h.len() - t.len() - 1] == b'.')
 }
 
 /// The allowlist saved in the database, sorted. Missing or unreadable is empty.

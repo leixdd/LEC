@@ -9,7 +9,15 @@
 //! are kept as links ([`safe_link`]); other hrefs (`javascript:`, `data:`, `file:`, relative)
 //! leave plain text. Nothing is ever executed or fetched here.
 
-use scraper::{Html, Node};
+use std::cell::{Cell as Counter, RefCell};
+use std::collections::HashMap;
+
+use html5ever::interface::TreeSink;
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
+use html5ever::tree_builder::{TreeBuilder, TreeBuilderOpts};
+use html5ever::{LocalName, TokenizerResult};
+use scraper::{Html, HtmlTreeSink, Node};
 
 /// An sRGB colour.
 pub type Rgb = [u8; 3];
@@ -368,8 +376,10 @@ pub fn image_src(src: &str) -> ImageSrc {
     }
     // Scheme-relative `//host/x.png` is fetched over HTTPS.
     let url = if s.starts_with("//") { format!("https:{s}") } else { s.to_string() };
+    // A single-label host (`localhost`, `com`, an intranet name) is never loaded or offered
+    // for trust: trusting `com` would trust every `.com` host.
     match host_of(&url) {
-        Some(host) if !url.chars().any(|c| c.is_control() || c == ' ') => ImageSrc::Remote { url, host },
+        Some(host) if (host.contains('.') || host.starts_with('[')) && !url.chars().any(|c| c.is_control() || c == ' ') => ImageSrc::Remote { url, host },
         _ => ImageSrc::Unsupported,
     }
 }
@@ -761,92 +771,125 @@ impl Flow {
 
 type NodeRef<'a> = ego_tree::NodeRef<'a, Node>;
 
-/// Deepest tag nesting handed to the HTML parser. html5ever checks the open-element stack on
-/// most start tags, so its time grows with nesting depth × tags: 100,000 nested `<div>`s take
-/// over half a minute. Start tags past this depth (and their end tags) are removed first.
+/// Deepest nesting of start tags handed to html5ever's tree builder. Its time grows with
+/// nesting depth × tags (100,000 nested `<div>`s take over half a minute), so start tags past
+/// this depth, and their end tags, never reach it.
 pub const PARSE_DEPTH: usize = 256;
+/// Most unclosed formatting tags (`b`, `font`, `a`, …) passed on. html5ever re-opens every
+/// open formatting element in each new block, so many of them multiply the tree.
+pub const FORMAT_DEPTH: usize = 32;
+/// Most tokens (tags, text runs, comments) passed on to the tree builder; the rest of a larger
+/// document is dropped. With the depth caps this bounds the parse however the HTML is built.
+/// Real mail stays far below it.
+pub const MAX_TOKENS: usize = 500_000;
 
 /// Elements that never nest: void elements, and ones a sibling start tag closes implicitly.
 const FLAT: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr", "p", "li", "dt", "dd", "td",
-    "th", "tr", "option", "optgroup", "thead", "tbody", "tfoot", "rt", "rp",
+    "th", "tr", "option", "optgroup", "thead", "tbody", "tfoot", "rt", "rp", "image", "keygen", "basefont", "bgsound", "frame",
 ];
 
-/// `html` with start tags past [`PARSE_DEPTH`] of estimated nesting removed, with their end
-/// tags. Shallow mail (all real mail) comes back borrowed and unchanged. Comments and the raw
-/// text of `script`, `style`, `textarea`, `title` and `xmp` are skipped over, not counted.
-pub fn limit_nesting(html: &str) -> std::borrow::Cow<'_, str> {
-    let b = html.as_bytes();
-    let mut depth = 0usize;
-    // Byte ranges of the tags to remove.
-    let mut cut: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while let Some(off) = b[i..].iter().position(|&c| c == b'<') {
-        let start = i + off;
-        if b[start..].starts_with(b"<!--") {
-            i = html[start + 4..].find("-->").map_or(b.len(), |e| start + 4 + e + 3);
-            continue;
+/// Formatting elements: the tree builder re-opens them in later blocks until their end tag.
+const FORMATTING: &[&str] = &["a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u"];
+
+/// Sits between html5ever's tokenizer and its tree builder. It sees the real tokens (so
+/// comments, quoted attributes, raw text and foreign content are exactly as the parser sees
+/// them) and drops start tags past [`PARSE_DEPTH`] (or past [`FORMAT_DEPTH`] open formatting
+/// tags) with their end tags, and everything after [`MAX_TOKENS`].
+struct Limiter<S> {
+    inner: S,
+    /// Names of the start tags passed on and not yet closed, innermost last.
+    open: RefCell<Vec<LocalName>>,
+    /// Formatting start tags passed on and not yet ended by their own end tag.
+    formatting: RefCell<Vec<LocalName>>,
+    /// Dropped start tags still awaiting their end tag, by name.
+    dropped: RefCell<HashMap<LocalName, usize>>,
+    tokens: Counter<usize>,
+    /// Start tags dropped.
+    cut: Counter<usize>,
+}
+
+impl<S: TokenSink> TokenSink for Limiter<S> {
+    type Handle = S::Handle;
+
+    fn process_token(&self, token: Token, line: u64) -> TokenSinkResult<S::Handle> {
+        let eof = matches!(token, Token::EOFToken);
+        if !eof && self.tokens.get() >= MAX_TOKENS {
+            return TokenSinkResult::Continue;
         }
-        let close = b.get(start + 1) == Some(&b'/');
-        let name_at = start + 1 + usize::from(close);
-        let name_len = b[name_at.min(b.len())..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'-' || **c == b':').count();
-        if name_len == 0 || !b[name_at].is_ascii_alphabetic() {
-            i = start + 1;
-            continue;
-        }
-        // The tag's end: the first `>` outside a quoted attribute value.
-        let mut j = name_at + name_len;
-        let mut quote = None;
-        while j < b.len() {
-            match (quote, b[j]) {
-                (None, b'"' | b'\'') => quote = Some(b[j]),
-                (Some(q), c) if c == q => quote = None,
-                (None, b'>') => break,
+        if let Token::TagToken(tag) = &token {
+            let name = &tag.name;
+            match tag.kind {
+                TagKind::StartTag if !tag.self_closing && !FLAT.contains(&&**name) => {
+                    let fmt = FORMATTING.contains(&&**name);
+                    if self.open.borrow().len() >= PARSE_DEPTH || fmt && self.formatting.borrow().len() >= FORMAT_DEPTH {
+                        *self.dropped.borrow_mut().entry(name.clone()).or_insert(0) += 1;
+                        self.cut.set(self.cut.get() + 1);
+                        return TokenSinkResult::Continue;
+                    }
+                    self.open.borrow_mut().push(name.clone());
+                    if fmt {
+                        self.formatting.borrow_mut().push(name.clone());
+                    }
+                }
+                TagKind::EndTag => {
+                    // The dropped tags are the innermost, so their end tags come first.
+                    if let Some(n) = self.dropped.borrow_mut().get_mut(name).filter(|n| **n > 0) {
+                        *n -= 1;
+                        return TokenSinkResult::Continue;
+                    }
+                    let mut open = self.open.borrow_mut();
+                    if let Some(at) = open.iter().rposition(|x| x == name) {
+                        open.truncate(at);
+                    }
+                    let mut f = self.formatting.borrow_mut();
+                    if let Some(at) = f.iter().rposition(|x| x == name) {
+                        f.remove(at);
+                    }
+                }
                 _ => {}
             }
-            j += 1;
         }
-        let end = (j + 1).min(b.len());
-        let name = html[name_at..name_at + name_len].to_ascii_lowercase();
-        let self_closing = b[j - 1] == b'/';
-        i = end;
-        if FLAT.contains(&name.as_str()) || self_closing && !close {
-            continue;
+        // Only tokens passed on count: dropped tags cost the tree builder nothing.
+        if !eof {
+            self.tokens.set(self.tokens.get() + 1);
         }
-        if close {
-            if depth > PARSE_DEPTH {
-                cut.push((start, end));
-            }
-            depth = depth.saturating_sub(1);
-            continue;
-        }
-        depth += 1;
-        if depth > PARSE_DEPTH {
-            cut.push((start, end));
-        }
-        if matches!(name.as_str(), "script" | "style" | "textarea" | "title" | "xmp") {
-            let closing = format!("</{name}");
-            // Case-insensitive search, without copying the rest of the document.
-            let needle = closing.as_bytes();
-            i = b[i..].windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle)).map_or(b.len(), |e| i + e);
-        }
+        self.inner.process_token(token, line)
     }
-    if cut.is_empty() {
-        return std::borrow::Cow::Borrowed(html);
+
+    fn end(&self) {
+        self.inner.end();
     }
-    let mut out = String::with_capacity(html.len());
-    let mut at = 0;
-    for (s, e) in cut {
-        out.push_str(&html[at..s]);
-        at = e;
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        self.inner.adjusted_current_node_present_but_not_in_html_namespace()
     }
-    out.push_str(&html[at..]);
-    std::borrow::Cow::Owned(out)
+}
+
+/// Parses `html` with html5ever as a browser would, through the [`Limiter`]. Returns the DOM
+/// and how many start tags were dropped (0 for all real mail).
+pub fn parse_dom(html: &str) -> (Html, usize) {
+    let builder = TreeBuilder::new(HtmlTreeSink::new(Html::new_document()), TreeBuilderOpts::default());
+    let limiter = Limiter {
+        inner: builder,
+        open: RefCell::new(Vec::new()),
+        formatting: RefCell::new(Vec::new()),
+        dropped: RefCell::new(HashMap::new()),
+        tokens: Counter::new(0),
+        cut: Counter::new(0),
+    };
+    let tok = Tokenizer::new(limiter, TokenizerOpts::default());
+    let input = BufferQueue::default();
+    input.push_back(StrTendril::from_slice(html));
+    while !matches!(tok.feed(&input), TokenizerResult::Done) {}
+    tok.end();
+    let cut = tok.sink.cut.get();
+    (tok.sink.inner.sink.finish(), cut)
 }
 
 /// Parses `html` (a whole document or a fragment) into blocks.
 pub fn parse(html: &str) -> Doc {
-    let dom = Html::parse_document(&limit_nesting(html));
+    let (dom, _) = parse_dom(html);
     let mut conv = Conv { images: 0, depth: 0 };
     let mut flow = Flow::default();
     conv.children(dom.tree.root(), &Ctx::default(), &mut flow, Kind::Para);

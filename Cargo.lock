@@ -1639,6 +1639,7 @@ version = "0.1.0"
 dependencies = [
  "ego-tree",
  "encoding_rs",
+ "html5ever",
  "libc",
  "mail-parser",
  "png",

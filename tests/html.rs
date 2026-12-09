@@ -396,16 +396,83 @@ fn deeply_nested_html_is_bounded_and_keeps_its_text() {
     }
 }
 
+/// Deepest element nesting of a DOM, walked without recursion.
+fn dom_depth(dom: &scraper::Html) -> usize {
+    let mut max = 0;
+    let mut stack = vec![(dom.tree.root(), 0usize)];
+    while let Some((n, d)) = stack.pop() {
+        max = max.max(d);
+        stack.extend(n.children().map(|c| (c, d + usize::from(c.value().is_element()))));
+    }
+    max
+}
+
 #[test]
-fn nesting_is_limited_before_parsing_without_touching_normal_mail() {
-    let normal = r##"<html><body><table><tr><td><div><p>Hi <b>there</b></p><ul><li>a<li>b</ul></div></td></tr></table><script>if (a<b) {}</script><!-- <div> --></body></html>"##;
-    assert!(matches!(html::limit_nesting(normal), std::borrow::Cow::Borrowed(_)), "shallow mail is unchanged");
+fn nesting_is_limited_while_parsing_without_touching_normal_mail() {
+    let normal = r##"<html><head><style>p{}</style></head><body><table><tr><td><div><p>Hi <b>there</b></p><ul><li>a<li>b</ul></div></td></tr></table>
+        <script>if (a<b) {}</script><!-- <div> --><svg><style>x</style></svg><font color=red><i>sloppy</font></body></html>"##;
+    let (dom, cut) = html::parse_dom(normal);
+    assert_eq!(cut, 0, "real mail loses nothing");
+    assert_eq!(dom.html(), scraper::Html::parse_document(normal).html(), "same tree as the plain parser");
     let deep = format!("{}x{}", "<div>".repeat(1000), "</div>".repeat(1000));
-    let cut = html::limit_nesting(&deep);
-    assert_eq!(cut.matches("<div>").count(), html::PARSE_DEPTH);
-    assert_eq!(cut.matches("</div>").count(), html::PARSE_DEPTH);
-    assert!(cut.contains('x'));
-    // Tags inside script and comments are not counted.
-    let raw = format!("<script>{}</script><!--{}-->ok", "<div>".repeat(1000), "<div>".repeat(1000));
-    assert!(matches!(html::limit_nesting(&raw), std::borrow::Cow::Borrowed(_)));
+    let (dom, cut) = html::parse_dom(&deep);
+    assert_eq!(cut, 1000 - html::PARSE_DEPTH);
+    assert!(dom_depth(&dom) <= html::PARSE_DEPTH + 2);
+    assert!(dom.html().contains('x'));
+}
+
+/// The bypasses of a hand-written pre-scan: html5ever's own tokenizer and tree builder decide
+/// what a quote, a comment end or raw text is, so none of these prefixes stop the limit.
+#[test]
+fn tricky_prefixes_cannot_bypass_the_nesting_limit() {
+    let prefixes = [
+        r#"<div x">"#,
+        "<div x'>",
+        "<!-->",
+        "<!-- a --!>",
+        "<svg><style>",
+        "<math><style>",
+        "<svg><script>",
+        "<svg><title>",
+        "<math><title>",
+        "<textarea></textarea><xmp></xmp>",
+        "<plaintext-not>",
+    ];
+    for prefix in prefixes {
+        let html = format!("{prefix}{}deep", "<div>".repeat(100_000));
+        let started = std::time::Instant::now();
+        let (dom, cut) = html::parse_dom(&html);
+        let took = started.elapsed();
+        assert!(cut >= 100_000 - html::PARSE_DEPTH, "{prefix}: only {cut} tags cut");
+        assert!(dom_depth(&dom) <= html::PARSE_DEPTH + 4, "{prefix}: the DOM nests {} deep", dom_depth(&dom));
+        // Uncapped, this takes over half a minute even in a release build.
+        assert!(took < std::time::Duration::from_secs(20), "{prefix}: parsing took {took:?}");
+        // Text inside svg and math is dropped by design; elsewhere it is kept.
+        if !prefix.contains("svg") && !prefix.contains("math") {
+            assert!(html::parse(&html).plain().contains("deep"), "{prefix}: text lost");
+        }
+    }
+}
+
+#[test]
+fn unclosed_formatting_tags_are_capped() {
+    let html = format!("{}<p>x</p><p>y</p>", (0..1000).map(|i| format!("<b id=b{i}>")).collect::<String>());
+    let (_, cut) = html::parse_dom(&html);
+    assert_eq!(cut, 1000 - html::FORMAT_DEPTH);
+}
+
+#[test]
+fn single_label_hosts_are_never_loaded_or_trusted() {
+    for src in ["http://localhost/x.png", "https://com/x.png", "http://intranet/logo.gif", "https://com./x.png"] {
+        assert_eq!(html::image_src(src), ImageSrc::Unsupported, "{src}");
+    }
+    let d = html::parse(r#"<img src="http://localhost/a.png" alt="a"><img src="https://img.example.com/b.png">"#);
+    assert_eq!(d.remote_hosts(), ["img.example.com"]);
+    let mut list = Vec::new();
+    assert!(!remote::add_host(&mut list, "com"), "a top-level domain cannot be trusted");
+    assert!(!remote::add_host(&mut list, "localhost"));
+    assert!(list.is_empty());
+    assert!(!remote::is_trusted("com", &["com".to_string()]));
+    assert!(!remote::is_trusted("example.com", &["com".to_string()]), "a stored single label trusts nothing");
+    assert!(remote::add_host(&mut list, "[2001:db8::1]"), "IPv6 literals are not single-label names");
 }

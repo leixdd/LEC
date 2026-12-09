@@ -497,7 +497,9 @@ fn reader(s: &State, p: &Pal) -> El {
     if d.file_missing {
         content = content.child(text(trf!("The message file is missing: {path}", path = d.path.display())).key("reader-missing").font(SMALL).color(p.warn).wrap());
     }
+    let loading = s.show_html && s.html_loading == Some(m.id);
     match s.html_view().filter(|_| s.show_html) {
+        None if loading => content = content.child(p.m(tr("Loading message…"), BODY).key("reader-html-loading")),
         Some(hv) => {
             let blocked = s.blocked_hosts();
             if !blocked.is_empty() {
