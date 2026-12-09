@@ -36,7 +36,7 @@ pub fn normalize_host(h: &str) -> Option<String> {
 
 /// Whether `host` is on `list` (exact host match, see the module docs).
 pub fn is_trusted(host: &str, list: &[String]) -> bool {
-    normalize_host(host).is_some_and(|h| list.iter().any(|t| *t == h))
+    normalize_host(host).is_some_and(|h| list.contains(&h))
 }
 
 /// The allowlist saved in the database, sorted. Missing or unreadable is empty.
@@ -308,6 +308,18 @@ mod tests {
         // No network: the host check fails before any connection.
         assert_eq!(fetch("https://tracker.example/p.gif", |_| false), Err("tracker.example is not trusted".into()));
         assert!(fetch("javascript:alert(1)", |_| true).is_err());
+    }
+
+    /// Needs the network: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn fetches_a_real_image_over_https_and_follows_trusted_redirects() {
+        let png = fetch("https://www.rust-lang.org/static/images/rust-logo-blk.svg", |_| true).unwrap();
+        assert!(png.starts_with(b"<svg") || png.starts_with(b"<?xml"), "{:?}", String::from_utf8_lossy(&png[..png.len().min(40)]));
+        // http → https on the same host.
+        assert!(fetch("http://rust-lang.org/static/images/rust-logo-blk.svg", |h| h == "rust-lang.org").is_ok());
+        // www. redirects to the bare host, which is not trusted.
+        assert!(fetch("http://www.rust-lang.org/static/images/rust-logo-blk.svg", |h| h == "www.rust-lang.org").is_err());
     }
 
     #[test]

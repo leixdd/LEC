@@ -12,6 +12,8 @@ use rune::{App, AppHandle, AppSpec, Key, KeyEvent, PopupMenu, TextEdit, Tx};
 use rusqlite::Connection;
 
 use crate::db::{self, DateRange, Detail, Location, Query, Row, Sort, Stats, View};
+use crate::html::{self, ImageSrc};
+use crate::remote;
 use crate::i18n::{self, Lang, LangPref, pl, tr};
 use crate::{Account, Event, GMAIL_SMTP, Protocol, Security, config_path, fetch, is_downloaded, load_password, save_password, smtp_defaults};
 
@@ -332,13 +334,15 @@ enum Section {
     Storage,
     Accounts,
     Language,
+    Images,
     Mcp,
 }
 
-const SECTIONS: [(Section, &str, &str); 4] = [
+const SECTIONS: [(Section, &str, &str); 5] = [
     (Section::Storage, "storage", "Storage"),
     (Section::Accounts, "accounts", "Accounts"),
     (Section::Language, "language", "Language"),
+    (Section::Images, "images", "Images"),
     (Section::Mcp, "mcp", "MCP"),
 ];
 
@@ -426,6 +430,29 @@ fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
+// ---------- HTML view ----------
+
+/// The open message's HTML body, converted, with its decoded inline (`cid:`/`data:`) images.
+pub struct HtmlView {
+    /// The message it belongs to.
+    id: i64,
+    doc: html::Doc,
+    /// Hosts of its remote images, in document order.
+    hosts: Vec<String>,
+    /// Inline images by [`html::Image::id`].
+    inline: HashMap<usize, rune::Image>,
+}
+
+/// A remote image, by URL, cached for the session.
+pub enum RemoteImg {
+    Loading,
+    Ready(rune::Image),
+    Failed,
+}
+
+/// Remote image fetches running at once per message.
+const FETCHERS: usize = 4;
+
 // ---------- State ----------
 
 /// A soft delete that can still be undone; `at` is stamped by `poll`.
@@ -503,6 +530,16 @@ pub struct State {
     removed_note: Option<String>,
     /// The language the view last drew in; a change is passed on to Rune and saved for `--mcp`.
     lang_seen: std::cell::Cell<Option<Lang>>,
+    /// Decodes images; set by the app's `setup` (absent in unit tests).
+    images: Option<rune::ImageCache>,
+    /// The open message's HTML body, when it has one.
+    html: Option<HtmlView>,
+    /// The reader shows HTML mail formatted (else its plain-text version).
+    show_html: bool,
+    /// Hosts whose remote images load (Settings › Images), sorted.
+    trusted: Vec<String>,
+    /// Remote images fetched this session, by URL.
+    remote: HashMap<String, RemoteImg>,
 }
 
 /// Whether this run asks for a `--scene` (rune applies scenes to windowed runs too).
@@ -574,6 +611,11 @@ impl State {
             remove: None,
             removed_note: None,
             lang_seen: std::cell::Cell::new(None),
+            images: None,
+            html: None,
+            show_html: true,
+            trusted: Vec::new(),
+            remote: HashMap::new(),
         };
         match db::open(&s.loc) {
             Ok(conn) => {
@@ -585,6 +627,10 @@ impl State {
                 s.utc_offset = db::utc_offset(&conn).unwrap_or(0);
                 match Prefs::load(&conn) {
                     Ok(p) => s.prefs = p,
+                    Err(e) => s.notice = Some(trf!("Could not read settings: {error}", error = e)),
+                }
+                match remote::load_trusted(&conn) {
+                    Ok(t) => s.trusted = t,
                     Err(e) => s.notice = Some(trf!("Could not read settings: {error}", error = e)),
                 }
                 s.db = Some(conn);
@@ -787,6 +833,120 @@ impl State {
         } else {
             self.open = Some(d);
         }
+        self.build_html();
+    }
+
+    /// Converts the open message's HTML body, decodes its inline images and starts fetching
+    /// its remote images from trusted hosts.
+    fn build_html(&mut self) {
+        self.html = self.open.as_ref().and_then(|d| {
+            let doc = html::parse(&d.html.as_ref()?.html);
+            Some(HtmlView { id: d.row.id, hosts: doc.remote_hosts(), doc, inline: HashMap::new() })
+        });
+        self.load_inline();
+        self.fetch_trusted();
+    }
+
+    /// Decodes the open HTML body's `cid:` and `data:` images (once the image cache exists).
+    fn load_inline(&mut self) {
+        let (Some(cache), Some(hv), Some(parts)) = (&self.images, &mut self.html, self.open.as_ref().and_then(|d| d.html.as_ref())) else { return };
+        let todo: Vec<(usize, Vec<u8>)> = hv
+            .doc
+            .images()
+            .into_iter()
+            .filter(|i| !hv.inline.contains_key(&i.id))
+            .filter_map(|i| match &i.src {
+                ImageSrc::Cid(c) => parts.cid(c).map(|b| (i.id, b.to_vec())),
+                ImageSrc::Data(b) => Some((i.id, b.clone())),
+                _ => None,
+            })
+            .collect();
+        for (id, bytes) in todo {
+            hv.inline.insert(id, cache.load(bytes));
+        }
+    }
+
+    /// Starts fetching the open HTML body's remote images whose host is trusted and that are
+    /// not cached yet, on up to [`FETCHERS`] background tasks. Headless runs fetch nothing.
+    fn fetch_trusted(&mut self) {
+        let Some(hv) = &self.html else { return };
+        let mut urls: Vec<String> = Vec::new();
+        for i in hv.doc.images() {
+            if let ImageSrc::Remote { url, host } = &i.src
+                && remote::is_trusted(host, &self.trusted)
+                && !self.remote.contains_key(url)
+                && !urls.contains(url)
+            {
+                urls.push(url.clone());
+            }
+        }
+        if urls.is_empty() {
+            return;
+        }
+        let Some(h) = self.handle.clone().filter(|_| !rune::is_headless() && !self.scene) else {
+            for u in urls {
+                self.remote.insert(u, RemoteImg::Failed);
+            }
+            return;
+        };
+        for u in &urls {
+            self.remote.insert(u.clone(), RemoteImg::Loading);
+        }
+        let per = urls.len().div_ceil(FETCHERS);
+        for batch in urls.chunks(per) {
+            let (batch, trusted, h) = (batch.to_vec(), self.trusted.clone(), h.clone());
+            let failed = batch.clone();
+            let spawned = rune::task::spawn("remote-images", move || {
+                for url in batch {
+                    let res = remote::fetch(&url, |host| remote::is_trusted(host, &trusted));
+                    h.update(move |s, _| {
+                        let img = match (res, &s.images) {
+                            (Ok(bytes), Some(cache)) => RemoteImg::Ready(cache.load(bytes)),
+                            _ => RemoteImg::Failed,
+                        };
+                        s.remote.insert(url, img);
+                    });
+                }
+            });
+            if spawned.is_err() {
+                for u in failed {
+                    self.remote.insert(u, RemoteImg::Failed);
+                }
+            }
+        }
+    }
+
+    /// Always loads images from `host` (saved), and fetches the open message's ones now.
+    fn trust_host(&mut self, host: &str) {
+        if remote::add_host(&mut self.trusted, host) {
+            self.save_trusted();
+        }
+        self.fetch_trusted();
+    }
+
+    /// Stops loading images from `host` (Settings › Images).
+    fn untrust_host(&mut self, host: &str) {
+        if remote::remove_host(&mut self.trusted, host) {
+            self.save_trusted();
+        }
+    }
+
+    fn save_trusted(&mut self) {
+        if let Some(conn) = &self.db {
+            let res = remote::save_trusted(conn, &self.trusted);
+            self.report(res);
+        }
+    }
+
+    /// The open message's HTML view, if it has one.
+    fn html_view(&self) -> Option<&HtmlView> {
+        let id = self.open.as_ref()?.row.id;
+        self.html.as_ref().filter(|h| h.id == id)
+    }
+
+    /// Hosts of the open HTML body's remote images that are not trusted.
+    fn blocked_hosts(&self) -> Vec<&str> {
+        self.html_view().map_or_else(Vec::new, |h| h.hosts.iter().filter(|x| !remote::is_trusted(x, &self.trusted)).map(String::as_str).collect())
     }
 
     /// Moves the selection by `step` (±1) in list order and scrolls the row into view.
@@ -1838,6 +1998,10 @@ fn scene_empty(s: &mut State) {
         s.report(res);
     }
     s.prefs = Prefs::default();
+    s.trusted.clear();
+    s.remote.clear();
+    s.html = None;
+    s.show_html = true;
     s.reload_accounts();
     s.selected = None;
     s.open = None;
@@ -2016,6 +2180,78 @@ fn scene_legacy_charsets(s: &mut State) {
     }
 }
 
+/// A 24×24 blue PNG, the inline (`cid:`) logo of the HTML scene.
+const LOGO_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAIAAABvFaqvAAAAH0lEQVR42mPw6f1PFcQwatCoQaMGjRo0atCoQQNvEABQ9yY95BKquAAAAABJRU5ErkJggg==";
+
+/// The HTML part of the HTML scene: headings, formatting, a link, a list, a table, a quote,
+/// an inline logo and remote images from two hosts (one a tracking pixel).
+const NEWSLETTER_HTML: &str = r##"<!DOCTYPE html><html><head><style>p { color: red }</style><script>alert("x")</script></head>
+<body><div style="display:none">Preheader you never see</div>
+<table width="100%"><tr><td align="center"><img src="cid:logo@demo" alt="Shop logo" width="48" height="48"></td></tr></table>
+<h1>Your order has shipped</h1>
+<p>Hello Lei, your order <b>#4821</b> is <i>on its way</i>. <span style="color:#b42318">Arrives Friday.</span></p>
+<p><a href="https://shop.example.com/track/4821">Track your parcel</a> · <a href="javascript:alert(1)">not a link</a></p>
+<img src="https://img.shop.example.com/banner.png" alt="Autumn sale banner" width="600" height="200">
+<ul><li>Tea set, qty 1</li><li>Mugs, qty <b>2</b></li></ul>
+<table border="1"><tr><th>Item</th><th>Price</th></tr><tr><td>Tea set</td><td>¥4,800</td></tr><tr><td>Mugs</td><td>¥2,400</td></tr></table>
+<blockquote>Thank you for shopping with us.</blockquote>
+<img src="https://track.example.net/open.gif" width="1" height="1">
+</body></html>"##;
+
+/// An HTML newsletter with an inline logo and blocked remote images, opened.
+fn scene_html_mail(s: &mut State) {
+    scene_empty(s);
+    let folder = std::env::temp_dir().join("lec-html-mail-scene");
+    let _ = std::fs::remove_dir_all(&folder);
+    let now = unix_now();
+    let raw = format!(
+        "From: Tea Shop <orders@shop.example.com>\r\nTo: lei@example.net\r\nSubject: Your order has shipped\r\nDate: {}\r\nMessage-ID: <html-1@demo>\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/related; boundary=\"R\"\r\n\r\n--R\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{}\r\n--R\r\nContent-Type: image/png\r\n\
+Content-ID: <logo@demo>\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: inline\r\n\r\n{LOGO_PNG}\r\n--R--\r\n",
+        rfc822(now - 600),
+        NEWSLETTER_HTML.replace('\n', "\r\n")
+    );
+    let Some(conn) = &s.db else { return };
+    let res = (|| -> db::Result<()> {
+        let id = db::insert_account(conn, &demo_account("Lei", "lei@example.net", Protocol::Imap, "imap.example.net", folder.clone()))?;
+        let path = crate::save_eml(&folder, "html-1", raw.as_bytes()).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        db::insert_message(conn, id, "html-1", &path, raw.as_bytes())?;
+        db::set_sync_result(conn, id, Some(1), Some(now - 120), None)?;
+        db::refresh_stats(conn, id)
+    })();
+    s.report(res);
+    s.reload_accounts();
+    s.select(0);
+    if let Some(id) = s.rows.first().map(|r| r.id) {
+        s.open_message(id);
+    }
+}
+
+/// The HTML scene in its plain-text view.
+fn scene_html_mail_plain(s: &mut State) {
+    scene_html_mail(s);
+    s.show_html = false;
+}
+
+/// The HTML scene with the image host trusted: only the tracking pixel's host is listed.
+fn scene_html_mail_trusted(s: &mut State) {
+    scene_html_mail(s);
+    s.trust_host("img.shop.example.com");
+}
+
+/// Settings › Images with two trusted domains.
+fn scene_settings_images(s: &mut State) {
+    scene_html_mail_trusted(s);
+    s.trust_host("cdn.example.org");
+    s.open_prefs();
+    s.section = Section::Images;
+}
+
+fn scene_ja_html_mail(s: &mut State) {
+    scene_html_mail(s);
+    ja(s);
+}
+
 fn scene_add_dialog_tiles(s: &mut State) {
     scene_empty(s);
     s.open_dialog();
@@ -2168,6 +2404,11 @@ const SCENES: &[Scene] = &[
     ("add-dialog-password-60", scene_add_dialog_password_60),
     ("redesign", scene_redesign),
     ("legacy-charsets", scene_legacy_charsets),
+    ("html-mail", scene_html_mail),
+    ("html-mail-plain", scene_html_mail_plain),
+    ("html-mail-trusted", scene_html_mail_trusted),
+    ("settings-images", scene_settings_images),
+    ("ja-html-mail", scene_ja_html_mail),
     ("compose", scene_compose),
     ("account-settings", scene_account_settings),
     ("account-edit", scene_account_edit),
@@ -2195,6 +2436,10 @@ const TITLEBAR: f32 = 32.0;
 pub fn app() -> App<State> {
     let spec = AppSpec {
         scenes: SCENES,
+        setup: Some(|s, waker| {
+            s.images = Some(rune::ImageCache::new(waker));
+            s.load_inline();
+        }),
         min_size: Some((640.0, 480.0)),
         poll: Some(poll),
         on_key: Some(on_key),
@@ -2662,6 +2907,60 @@ mod tests {
     }
 
     /// Applying any scene to a state on a real database file leaves the file's rows alone.
+    #[test]
+    fn html_mail_blocks_untrusted_hosts_and_trusting_one_is_saved() {
+        let dir = std::env::temp_dir().join(format!("lec-html-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mail.db").to_string_lossy().into_owned();
+        let mut s = State::new(file.clone(), None);
+        let folder = dir.join("mail");
+        let raw = format!("From: a@shop.test\r\nTo: b@example.com\r\nSubject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n{NEWSLETTER_HTML}");
+        {
+            let conn = s.db.as_ref().unwrap();
+            let acct = db::insert_account(conn, &demo_account("A", "b@example.com", Protocol::Imap, "imap.example.com", folder.clone())).unwrap();
+            let path = crate::save_eml(&folder, "1", raw.as_bytes()).unwrap();
+            db::insert_message(conn, acct, "1", &path, raw.as_bytes()).unwrap();
+        };
+        s.reload_accounts();
+        s.select(0);
+        let id = s.rows[0].id;
+        s.open_message(id);
+        assert!(s.html_view().is_some(), "an HTML message has an HTML view");
+        assert!(s.show_html, "formatted by default");
+        assert_eq!(s.blocked_hosts(), ["img.shop.example.com", "track.example.net"]);
+        assert!(s.remote.is_empty(), "nothing is fetched from untrusted hosts");
+        s.trust_host("img.shop.example.com");
+        assert_eq!(s.blocked_hosts(), ["track.example.net"]);
+        // Unit tests have no app handle: the trusted image is marked failed rather than fetched.
+        assert!(matches!(s.remote.get("https://img.shop.example.com/banner.png"), Some(RemoteImg::Failed)));
+        // The list survives a restart.
+        let mut again = State::new(file.clone(), None);
+        assert_eq!(again.trusted, ["img.shop.example.com"]);
+        again.untrust_host("img.shop.example.com");
+        assert!(State::new(file, None).trusted.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn plain_text_mail_has_no_html_view() {
+        let (mut s, dir) = offline_state("plain-no-html");
+        let folder = dir.join("mail");
+        let raw = b"From: a@x.test\r\nTo: b@x.test\r\nSubject: Plain\r\n\r\nJust text.\r\n";
+        {
+            let conn = s.db.as_ref().unwrap();
+            let acct = s.accounts[0].cfg.id;
+            let path = crate::save_eml(&folder, "p1", raw).unwrap();
+            db::insert_message(conn, acct, "p1", &path, raw).unwrap();
+        };
+        s.reload_rows();
+        let id = s.rows[0].id;
+        s.open_message(id);
+        assert!(s.html_view().is_none());
+        assert!(s.blocked_hosts().is_empty());
+        assert_eq!(s.open.as_ref().unwrap().body.trim(), "Just text.");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn scenes_never_touch_a_file_database() {
         let dir = std::env::temp_dir().join(format!("lec-scene-test-{}", std::process::id()));

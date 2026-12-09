@@ -454,10 +454,10 @@ fn length(v: &str, base: f32) -> Option<f32> {
     }
 }
 
-/// Content the user never sees: `hidden`, `display:none`, `visibility:hidden`, `mso-hide:all`
+/// Content the user never sees: the `hidden` attribute, `display:none`, `visibility:hidden`, `mso-hide:all`
 /// and the zero-height `overflow:hidden` preheader trick.
 fn hidden(e: &scraper::node::Element) -> bool {
-    if e.attr("hidden").is_some() || e.attr("aria-hidden").is_some_and(|v| v.eq_ignore_ascii_case("true")) && e.name() != "img" {
+    if e.attr("hidden").is_some() {
         return true;
     }
     let Some(style) = e.attr("style") else { return false };
