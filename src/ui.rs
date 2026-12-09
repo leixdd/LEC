@@ -2242,13 +2242,22 @@ fn rfc822(ts: i64) -> String {
 
 const CAEA_BODY: &str = "CAEA のお申し込み画面で、\nメールアドレスの確認を受け付けました。\n\n認証コード: 502150\n\nお申し込み画面にこのコードを\n入力してください。\n有効期限は10分です。\n\nお心当たりがない場合は、\nこのメールを破棄してください。\n\nYou asked to confirm your email\non the CAEA application page.\n\nVerification code: 502150\n\nEnter this code on the application page.\nIt is valid for 10 minutes.\n";
 
+/// The temp folder for a scene's demo .eml files, emptied first. The app uses one fixed folder
+/// per scene, so repeated runs don't pile up demo files. Unit tests run scenes in parallel in
+/// one process: each call gets its own folder, so no test deletes another's files mid-run.
+fn scene_folder(name: &str) -> PathBuf {
+    #[cfg(test)]
+    let name = format!("{name}-{}-{}", std::process::id(), crate::random_token());
+    let folder = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&folder);
+    folder
+}
+
 /// ~13 demo messages with real .eml files in a temp folder: two code mails, eight bounces
 /// and a few normal mails, so grouping, badges and the code and bounce cards can be checked.
 fn scene_redesign(s: &mut State) {
     scene_empty(s);
-    // One fixed folder, emptied first, so repeated runs don't pile up demo files.
-    let folder = std::env::temp_dir().join("lec-redesign-scene");
-    let _ = std::fs::remove_dir_all(&folder);
+    let folder = scene_folder("lec-redesign-scene");
     let now = unix_now();
     let plain = |id: &str, from: &str, subject: &str, ts: i64, body: &str| {
         format!("From: {from}\r\nTo: lei@example.net\r\nSubject: {subject}\r\nDate: {}\r\nMessage-ID: <{id}@demo>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}", rfc822(ts), body.replace('\n', "\r\n"))
@@ -2300,8 +2309,7 @@ fn scene_redesign(s: &mut State) {
 fn scene_legacy_charsets(s: &mut State) {
     use encoding_rs::{EUC_JP, Encoding, ISO_2022_JP, SHIFT_JIS};
     scene_empty(s);
-    let folder = std::env::temp_dir().join("lec-legacy-charsets-scene");
-    let _ = std::fs::remove_dir_all(&folder);
+    let folder = scene_folder("lec-legacy-charsets-scene");
     let now = unix_now();
     let enc = |e: &'static Encoding, t: &str| e.encode(t).0.into_owned();
     let word = |e: &'static Encoding, t: &str| {
@@ -2383,12 +2391,11 @@ fn scene_html_mail_shared(s: &mut State) {
     html_mail_scene(s, SHARED_HOSTS_HTML, "lec-html-shared-scene");
 }
 
-/// Opens a newsletter with `html` as its body, plus the inline logo, saved in the temp folder
-/// `dir` (one per scene: tests running in parallel must not delete each other's files).
+/// Opens a newsletter with `html` as its body, plus the inline logo, saved in the scene folder
+/// `dir` (see [`scene_folder`]).
 fn html_mail_scene(s: &mut State, html: &str, dir: &str) {
     scene_empty(s);
-    let folder = std::env::temp_dir().join(dir);
-    let _ = std::fs::remove_dir_all(&folder);
+    let folder = scene_folder(dir);
     let now = unix_now();
     let raw = format!(
         "From: Tea Shop <orders@shop.example.com>\r\nTo: lei@example.net\r\nSubject: Your order has shipped\r\nDate: {}\r\nMessage-ID: <html-1@demo>\r\nMIME-Version: 1.0\r\n\
@@ -2416,8 +2423,7 @@ Content-ID: <logo@demo>\r\nContent-Transfer-Encoding: base64\r\nContent-Disposit
 /// An HTML message with a 20,000-row table: the reader draws the first part only.
 fn scene_html_mail_huge(s: &mut State) {
     scene_empty(s);
-    let folder = std::env::temp_dir().join("lec-html-huge-scene");
-    let _ = std::fs::remove_dir_all(&folder);
+    let folder = scene_folder("lec-html-huge-scene");
     let rows: String = (0..20_000).map(|i| format!("<tr><td>Item {i}</td><td>{i}</td></tr>")).collect();
     let raw = format!("From: Report <report@example.com>\r\nTo: lei@example.net\r\nSubject: Big report\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<h1>Report</h1><table border=1>{rows}</table>", rfc822(unix_now() - 60));
     let Some(conn) = &s.db else { return };
