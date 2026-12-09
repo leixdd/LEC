@@ -2941,6 +2941,51 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Once both image hosts are trusted, a later message from them has no banner, and the
+    /// trusted list is read back from the database after a restart.
+    #[test]
+    fn trusted_hosts_apply_to_later_messages_without_a_banner() {
+        let dir = std::env::temp_dir().join(format!("lec-html-later-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mail.db").to_string_lossy().into_owned();
+        let folder = dir.join("mail");
+        let raw = format!("From: a@shop.test\r\nTo: b@example.com\r\nSubject: Hi\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n{NEWSLETTER_HTML}");
+        let mut s = State::new(file.clone(), None);
+        let acct = {
+            let conn = s.db.as_ref().unwrap();
+            let acct = db::insert_account(conn, &demo_account("A", "b@example.com", Protocol::Imap, "imap.example.com", folder.clone())).unwrap();
+            let path = crate::save_eml(&folder, "1", raw.as_bytes()).unwrap();
+            db::insert_message(conn, acct, "1", &path, raw.as_bytes()).unwrap();
+            acct
+        };
+        s.reload_accounts();
+        s.select(0);
+        let id = s.rows[0].id;
+        s.open_message(id);
+        assert_eq!(s.blocked_hosts(), ["img.shop.example.com", "track.example.net"]);
+        s.trust_host("img.shop.example.com");
+        s.trust_host("track.example.net");
+        assert!(s.blocked_hosts().is_empty(), "no host left to block, so no banner");
+
+        // A restart, then a second message from the same senders.
+        let mut again = State::new(file.clone(), None);
+        assert_eq!(again.trusted, ["img.shop.example.com", "track.example.net"]);
+        {
+            let conn = again.db.as_ref().unwrap();
+            let raw2 = raw.replace("Subject: Hi", "Subject: Again");
+            let path = crate::save_eml(&folder, "2", raw2.as_bytes()).unwrap();
+            db::insert_message(conn, acct, "2", &path, raw2.as_bytes()).unwrap();
+        }
+        again.reload_accounts();
+        again.select(0);
+        let id = again.rows.iter().find(|r| r.subject == "Again").expect("the second message").id;
+        again.open_message(id);
+        assert!(again.html_view().is_some(), "the later message is formatted");
+        assert!(again.blocked_hosts().is_empty(), "trusted hosts stay trusted for future messages");
+        assert!(again.remote.contains_key("https://img.shop.example.com/banner.png"), "its trusted image is handled");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn plain_text_mail_has_no_html_view() {
         let (mut s, dir) = offline_state("plain-no-html");
