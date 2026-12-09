@@ -308,3 +308,68 @@ fn legacy_japanese_charsets_show_as_text() {
     let subject = find(&tree, "reader-subject").expect("the reader is open");
     assert!(subject.to_string().contains("FAX 受信のお知らせ"), "reader subject: {subject}");
 }
+
+/// An HTML message renders formatted on its paper card, with the blocked-images banner listing
+/// both remote image hosts and a pressable Trust button for each; no tags, scripts or hidden
+/// preheader text reach the reader.
+#[test]
+fn html_mail_shows_formatted_with_the_blocked_images_banner() {
+    let (tree, stderr) = render("html-mail", 1280, 800);
+    assert!(!stderr.contains("0 pt tall"), "a scroll viewport collapsed:\n{stderr}");
+    let win = [0.0, 0.0, 1280.0, 800.0];
+    let banner = find(&tree, "images-banner").expect("the blocked-images banner");
+    let b = rect(banner);
+    assert!(b[3] > 0.0 && inside(b, win), "banner {b:?}");
+    for key in ["btn-trust-img.shop.example.com", "btn-trust-track.example.net", "btn-view-mode"] {
+        let n = find(&tree, key).unwrap_or_else(|| panic!("no {key}"));
+        let r = rect(n);
+        assert!(r[2] > 0.0 && inside(r, win), "{key} {r:?} is not in the window");
+        let actions: Vec<&str> = n["actions"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        assert!(actions.contains(&"click"), "{key} cannot be pressed: {actions:?}");
+    }
+    let body = find(&tree, "reader-html").expect("the HTML body");
+    assert!(rect(body)[1] > b[1], "the banner is above the email content");
+    let text = body.to_string();
+    for t in ["Your order has shipped", "Track your parcel", "Tea set, qty 1", "¥4,800", "Thank you for shopping with us."] {
+        assert!(text.contains(t), "{t} is not shown");
+    }
+    for t in ["<h1>", "<p>", "alert(", "color: red", "Preheader you never see"] {
+        assert!(!text.contains(t), "{t} reached the reader");
+    }
+    assert!(find(&tree, "reader-body").is_none(), "the plain-text body is not shown in the HTML view");
+
+    // Trusting the image host leaves only the tracking pixel's host in the banner.
+    let (tree, _) = render("html-mail-trusted", 1280, 800);
+    assert!(find(&tree, "btn-trust-track.example.net").is_some());
+    assert!(find(&tree, "btn-trust-img.shop.example.com").is_none());
+
+    // The toggle shows the plain-text version, without the banner.
+    let (tree, _) = render("html-mail-plain", 1280, 800);
+    assert!(find(&tree, "reader-body").is_some() && find(&tree, "reader-html").is_none() && find(&tree, "images-banner").is_none());
+
+    let (tree, _) = render("ja-html-mail", 1280, 800);
+    assert_eq!(name_states(&tree, "images-banner").0, "外部画像をブロックしました");
+}
+
+/// Settings › Images lists the trusted domains, each with a Remove button inside the dialog.
+#[test]
+fn settings_images_lists_trusted_domains() {
+    check_in("settings-images", "settings-dialog", 1280, 800, &["btn-untrust-cdn.example.org", "btn-untrust-img.shop.example.com", "settings-nav-images"]);
+}
+
+/// A huge HTML message (20,000 table rows) draws only its first part, with a note and a
+/// Show plain text button, so drawing can't stall the UI.
+#[test]
+fn huge_html_mail_draws_a_capped_part_with_a_plain_text_action() {
+    let started = std::time::Instant::now();
+    let (tree, stderr) = render("html-mail-huge", 1280, 800);
+    assert!(!stderr.contains("0 pt tall"), "{stderr}");
+    assert!(find(&tree, "reader-html").is_some());
+    assert!(find(&tree, "reader-html-truncated").is_some(), "the note is shown");
+    let btn = find(&tree, "btn-html-truncated-plain").expect("the Show plain text action");
+    let actions: Vec<&str> = btn["actions"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    assert!(actions.contains(&"click"));
+    let text = tree.to_string();
+    assert!(text.contains("Item 10") && !text.contains("Item 19999"), "only the first part is drawn");
+    assert!(started.elapsed() < std::time::Duration::from_secs(120), "took {:?}", started.elapsed());
+}

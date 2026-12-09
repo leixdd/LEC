@@ -18,6 +18,14 @@ serde_json = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 # statvfs for the Settings › Storage disk numbers (already in the lock file via other crates).
 libc = "0.2.191"
+# HTML mail: html5ever (browser-grade HTML5 parsing, repairs malformed mail as a browser does)
+# with a small DOM tree. No default features: no CLI, no parse-error collection.
+scraper = { version = "0.29", default-features = false }
+# scraper's DOM tree type, walked directly (same version scraper uses).
+ego-tree = "0.11"
+# html5ever's tokenizer and tree builder, driven directly so a TokenSink can cap nesting before
+# the tree builder sees a tag (same version scraper uses).
+html5ever = "0.40"
 
 [dev-dependencies]
 # Decodes `--snap` screenshots in tests/scenes.rs (already in the lock file via rune).

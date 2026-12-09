@@ -778,6 +778,8 @@ pub struct Detail {
     pub body: String,
     /// The raw message source, empty when the file is missing.
     pub raw: String,
+    /// The `text/html` body and its Content-ID parts, when the message has one.
+    pub html: Option<crate::html::Parts>,
     pub file_missing: bool,
 }
 
@@ -816,6 +818,7 @@ pub fn message(conn: &Connection, id: i64) -> Result<Option<Detail>> {
                     folder: r.get(20)?,
                     body: String::new(),
                     raw: String::new(),
+                    html: None,
                     file_missing: false,
                 })
             },
@@ -825,6 +828,7 @@ pub fn message(conn: &Connection, id: i64) -> Result<Option<Detail>> {
         match std::fs::read(&d.path) {
             Ok(raw) => {
                 d.body = crate::summarize(&raw).body;
+                d.html = crate::html::extract(&raw);
                 d.raw = String::from_utf8_lossy(&raw).into_owned();
             }
             Err(_) => {

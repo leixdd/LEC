@@ -1,5 +1,7 @@
 //! The three-pane view: sidebar, message list and reader, plus the modals.
 
+mod body;
+
 use rune::tok::{Family, TextStyle};
 use rune::{Color, Cx, El, FileDialogOptions, GrowthSpec, ScrollSpec, TextEdit, col, el, row, text, text_input};
 
@@ -433,6 +435,9 @@ fn reader(s: &State, p: &Pal) -> El {
         .child(tool(p, "btn-read", tr(if m.read { "Mark unread" } else { "Mark read" })).on_press(|s: &mut State| s.toggle_read()))
         .child(tool(p, "btn-more-from", tr("More from sender")).on_press(move |s: &mut State| s.set_search(&format!("from:{addr}"))))
         .child(tool(p, "btn-source", tr("View source")).on_press(|s: &mut State| s.show_source = true))
+        .children(s.html_view().map(|_| {
+            tool(p, "btn-view-mode", tr(if s.show_html { "Show plain text" } else { "Show formatted" })).on_press(|s: &mut State| s.show_html = !s.show_html)
+        }))
         .child(tool(p, "btn-delete", tr("Delete")).on_press(|s: &mut State| s.delete_open()));
     let nav = row().gap(6.0)
         .child(p.m(if pos > 0 { trf!("{pos} of {count}", pos = pos, count = of) } else { trf!("– of {count}", count = of) }, SMALL).key("reader-position"))
@@ -492,7 +497,29 @@ fn reader(s: &State, p: &Pal) -> El {
     if d.file_missing {
         content = content.child(text(trf!("The message file is missing: {path}", path = d.path.display())).key("reader-missing").font(SMALL).color(p.warn).wrap());
     }
-    content = content.child(text(d.body.clone()).key("reader-body").font(READ).color(p.text).wrap().w_full());
+    let loading = s.show_html && s.html_loading == Some(m.id);
+    match s.html_view().filter(|_| s.show_html) {
+        None if loading => content = content.child(p.m(tr("Loading message…"), BODY).key("reader-html-loading")),
+        Some(hv) => {
+            let blocked = s.blocked_hosts();
+            if !blocked.is_empty() {
+                content = content.child(body::blocked_banner(p, &blocked));
+            }
+            content = content.child(body::html_body(s, p, hv));
+        }
+        None => {
+            if let Some((_, note)) = s.html_note.filter(|(id, _)| *id == m.id) {
+                let why = match note {
+                    super::HtmlNote::TooLarge => tr("This message's HTML is too large to show formatted, so its plain text is shown."),
+                    super::HtmlNote::Failed => tr("This message could not be shown formatted, so its plain text is shown."),
+                    super::HtmlNote::Slow => tr("This message is taking long to show formatted, so its plain text is shown for now."),
+                };
+                content = content.child(p.m(why, SMALL).key("reader-html-note").role("status").wrap());
+            }
+            let body = s.html_view().and_then(|h| h.plain.clone()).unwrap_or_else(|| d.body.clone());
+            content = content.child(text(body).key("reader-body").font(READ).color(p.text).wrap().w_full());
+        }
+    }
 
     pane.child(toolbar)
         .child(el().w_full().h(1.0).fill(p.line))
@@ -751,6 +778,7 @@ fn prefs_dialog(s: &State, p: &Pal, system: Lang) -> El {
         Section::Storage => storage_page(s, p),
         Section::Accounts => accounts_page(s, p),
         Section::Language => language_page(s, p, system),
+        Section::Images => images_page(s, p),
         Section::Mcp => mcp_page(s, p),
     };
     col().key("settings-dialog").role("dialog").label(tr("Settings")).w_full().max_w(760.0).h(500.0).radius(12.0).fill(p.side).border(1.0, p.line)
@@ -871,6 +899,26 @@ fn language_page(s: &State, p: &Pal, system: Lang) -> El {
         .child(p.m(tr("Choose the language of the app. System follows your Mac's language."), SMALL).wrap())
         .child(group)
         .child(p.m(tr("Changes apply immediately."), SMALL))
+}
+
+/// Settings › Images: the domains whose remote images load, each removable.
+fn images_page(s: &State, p: &Pal) -> El {
+    let mut page = col().key("settings-images").w_full().padding(20.0).gap(14.0)
+        .child(p.t(tr("Images"), HEAD))
+        .child(p.m(tr("Remote images in HTML mail are blocked unless their domain is trusted, so senders cannot tell when you open a message. Images sent inside the message always show."), SMALL).wrap())
+        .child(p.m(tr("TRUSTED DOMAINS"), SECTION));
+    if s.trusted.is_empty() {
+        page = page.child(p.m(tr("No trusted domains yet. Trust one from the banner above a message's blocked images."), BODY).key("trusted-empty").wrap());
+    }
+    for host in &s.trusted {
+        let h = host.clone();
+        page = page.child(row().key(format!("trusted-{host}")).role("group").label(host.clone()).w_full().padding(10.0).gap(10.0).radius(8.0).items_center()
+            .fill(p.bg).border(1.0, p.line)
+            .child(text(host.clone()).font(BODY).color(p.text).grow(1.0).min_w(0.0).truncate())
+            .child(p.button(&format!("btn-untrust-{host}"), tr("Remove"), false).label(trf!("Stop loading images from {host}", host = host))
+                .on_press(move |s: &mut State| s.untrust_host(&h))));
+    }
+    page.child(p.m(tr("A trusted domain covers its subdomains: trusting example.com also loads images from cdn.example.com, but not from notexample.com."), SMALL).wrap())
 }
 
 /// A checkbox row: a box with a tick, then the label.
