@@ -6,8 +6,10 @@ A small desktop app for macOS, Arch Linux and Windows 11 (x64) that downloads ma
 
 ```sh
 ./build.sh
-open "dist/Local Email Client.app"   # or drag it into /Applications
+open "dist/macos-arm64/Local Email Client.app"   # Apple Silicon; Intel: dist/macos-x64. Or drag it into /Applications
 ```
+
+`build.sh` builds both an Apple Silicon (`aarch64-apple-darwin`) and an Intel (`x86_64-apple-darwin`) app, and zips each for sharing as `dist/local-email-client-<version>-macos-arm64.zip` and `dist/local-email-client-<version>-macos-x64.zip`. rustup installs both targets from `rust-toolchain.toml`.
 
 Passwords are kept in the macOS login Keychain, keyed by account rather than by app. Outgoing mail (SMTP) signs in with the same username and password as incoming mail; the outgoing server, port and security (SSL/TLS on 465 or STARTTLS on 587) are set when adding an account and can be changed in Settings › Accounts. The ad-hoc signature changes with every build, so after a rebuild (or when switching between `cargo run` and the app), macOS may ask once to allow access to a saved password. Choose "Always Allow".
 

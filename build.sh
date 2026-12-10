@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Builds a release binary and packages it as "dist/Local Email Client.app" (ad-hoc signed).
+# On macOS: builds Apple Silicon and Intel release binaries, packages each as an ad-hoc signed
+# "Local Email Client.app" in dist/macos-arm64 and dist/macos-x64, and zips each as
+# dist/local-email-client-<version>-macos-<arch>.zip.
 # On Linux (Arch): checks the pacman packages, builds, and stages the binary and its .desktop
 # entry in dist/linux. On Windows (Git Bash): builds and zips the exe and README as
 # dist/local-email-client-<version>-windows-x64.zip (build.ps1 does the same from PowerShell).
@@ -8,7 +10,6 @@ cd "$(dirname "$0")"
 
 NAME="Local Email Client"
 EXE="local-email-client"
-APP="dist/$NAME.app"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
 
 case "$(uname -s)" in
@@ -67,12 +68,19 @@ if [ "$(uname -s)" = "Linux" ]; then
   exit 0
 fi
 
-cargo build --release
+for ARCH in arm64 x64; do
+  case "$ARCH" in
+    arm64) TARGET="aarch64-apple-darwin" ;;
+    x64) TARGET="x86_64-apple-darwin" ;;
+  esac
+  cargo build --release --target "$TARGET"
 
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
-cp "target/release/$EXE" "$APP/Contents/MacOS/$EXE"
-cat > "$APP/Contents/Info.plist" <<PLIST
+  APP="dist/macos-$ARCH/$NAME.app"
+  ZIP="dist/$EXE-$VERSION-macos-$ARCH.zip"
+  rm -rf "$APP" "$ZIP"
+  mkdir -p "$APP/Contents/MacOS"
+  cp "target/$TARGET/release/$EXE" "$APP/Contents/MacOS/$EXE"
+  cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -90,5 +98,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --sign - "$APP"
-echo "Built $APP ($VERSION)"
+  codesign --force --sign - "$APP"
+  ditto -c -k --keepParent "$APP" "$ZIP"
+  echo "Built $APP and $ZIP ($VERSION)"
+done
