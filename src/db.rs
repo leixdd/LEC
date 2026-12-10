@@ -516,7 +516,8 @@ const RENAME_BATCH: usize = 500;
 /// [`crate::save_eml`] gives now, renaming the file. On Windows that is a name with upper-case
 /// letters or a reserved device name (a store from before Windows support, or copied from
 /// another OS): on NTFS such a name can collide with another id's. Elsewhere names never
-/// changed, so nothing is renamed. Returns how many rows were changed. Idempotent.
+/// changed, so nothing is renamed. Returns how many rows were changed. Idempotent, and cheap
+/// once done: an account with no older name left returns before any other query or disk access.
 ///
 /// A row is changed only when its file name decodes to its id, and:
 /// - its file is on disk under exactly the row's name (NTFS lookups ignore case, so the folder
@@ -529,10 +530,29 @@ const RENAME_BATCH: usize = 500;
 /// Rows are updated in transactions of [`RENAME_BATCH`]. If one fails, the files it renamed go
 /// back under their old names, so files and rows stay in step.
 pub fn rename_legacy_files(conn: &Connection, account: i64) -> Result<usize> {
-    let rows: Vec<(i64, String, String)> = {
+    // Candidates: rows whose file name decodes to their id but is not today's name. After the
+    // first migration there are none, and a fetch stops here without touching other accounts'
+    // rows or the disk.
+    let candidates: Vec<(i64, PathBuf, PathBuf)> = {
         let mut st = conn.prepare("SELECT id, uid, path FROM messages WHERE account_id = ?1")?;
-        st.query_map([account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_>>()?
+        let rows = st.query_map([account], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, uid, path) = row?;
+            let old = PathBuf::from(&path);
+            let Some(name) = old.file_name().and_then(|n| n.to_str()) else { continue };
+            let want = crate::file_name(&uid);
+            if name == want || crate::uid_from_file_name(name).as_deref() != Some(uid.as_str()) {
+                continue;
+            }
+            let new = old.with_file_name(&want);
+            out.push((id, old, new));
+        }
+        out
     };
+    if candidates.is_empty() {
+        return Ok(0);
+    }
     // How many rows (of any account) point at each path, case folded.
     let fold = |p: &Path| p.to_string_lossy().to_lowercase();
     let mut users: HashMap<String, usize> = HashMap::new();
@@ -552,14 +572,7 @@ pub fn rename_legacy_files(conn: &Connection, account: i64) -> Result<usize> {
         names.contains(name)
     };
     let mut plan: Vec<(i64, PathBuf, PathBuf, bool)> = Vec::new();
-    for (id, uid, path) in rows {
-        let old = PathBuf::from(&path);
-        let Some(name) = old.file_name().and_then(|n| n.to_str()) else { continue };
-        let want = crate::file_name(&uid);
-        if name == want || crate::uid_from_file_name(name).as_deref() != Some(uid.as_str()) {
-            continue;
-        }
-        let new = old.with_file_name(&want);
+    for (id, old, new) in candidates {
         if users.get(&fold(&old)) != Some(&1) || users.contains_key(&fold(&new)) {
             continue;
         }
