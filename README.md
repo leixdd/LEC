@@ -46,14 +46,18 @@ The app draws with Direct3D 12. Build prerequisites:
 - The MSVC build tools: Visual Studio 2022 (Community is enough) or the Build Tools for Visual Studio 2022, with the "Desktop development with C++" workload (MSVC x64 compiler and a Windows SDK). SQLite and `ring` are compiled from C.
 - Git (for the `rune` dependency).
 
-From PowerShell (or a "Developer PowerShell for VS 2022" if cargo cannot find the MSVC linker):
+To package it as `dist\local-email-client-<version>-windows-x64.zip`, double-click `build.cmd`, or run `build` in cmd, `.\build.cmd` in PowerShell (`.\build.ps1` works too where the execution policy allows scripts), or `./build.sh` in Git Bash. They all make the same zip.
 
-```powershell
-cargo run --release            # build and start it
-.\build.ps1                    # or package it: dist\local-email-client-<version>-windows-x64.zip
-```
+`build.ps1` (which `build.cmd` runs) and `build.sh` find MSVC's `link.exe` themselves:
+- If the first `link.exe` on `PATH` is not MSVC's (Git's own `usr\bin\link.exe` is not a linker) or there is none, they locate Visual Studio with `vswhere` and point cargo at its linker for that run only.
+- No Developer PowerShell is needed, and no setting is changed.
+- Without the MSVC build tools they say so and stop.
 
-Under Git Bash, `./build.sh` makes the same zip. Git's own `/usr/bin/link.exe` is not the MSVC linker; `build.sh` points cargo at the MSVC one when that one comes first on `PATH`. For a plain `cargo build` in Git Bash, use a Developer PowerShell instead or set `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` to MSVC's `link.exe`.
+To build and start it directly with `cargo run --release`, use PowerShell or cmd. If cargo picks up Git's `link.exe` there (Git's `usr\bin` on `PATH`), use a "Developer PowerShell for VS 2022" or set `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` to MSVC's `link.exe`.
+
+The Windows exe is a GUI app, so double-clicking it opens no console window. Typed in a terminal with arguments (`--help`, `--scene`), it prints to that terminal, but cmd and PowerShell do not wait for a GUI app: the prompt returns at once and the output can appear after it. To wait for it and capture the output:
+- PowerShell: `.\local-email-client.exe --help | Out-String`
+- cmd: `start "" /wait local-email-client.exe --help`
 
 The zip is portable: unzip it anywhere and run `local-email-client.exe`; there is no installer. The database is `%LOCALAPPDATA%\local-email-client\mail.db` and an `accounts.json` to import is read from `%APPDATA%\local-email-client\`. `LOCAL_EMAIL_CLIENT_DB` and `LOCAL_EMAIL_CLIENT_CONFIG` override both, as on macOS. Passwords are kept in Windows Credential Manager (Windows Credentials, generic credentials named `local-email-client:...`). Message files are named so that ids differing only in upper and lower case, and ids such as `CON` or `NUL`, never collide on NTFS; a Download folder copied from macOS or Linux is renamed to these names on the first fetch. The MCP client config points at the `.exe` you run.
 
