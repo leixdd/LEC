@@ -1115,6 +1115,38 @@ mod tests {
         assert_eq!(xdg_dir(&home, Some("".into()), ".config"), home.join(".config/local-email-client"));
     }
 
+    /// On Windows a relative %LOCALAPPDATA% or %APPDATA% is ignored, as a relative XDG variable
+    /// is: the folder is under the Known Folder, absolute, never under the working folder. Runs
+    /// in a child process of this test binary, because the environment is process-wide and
+    /// `set_var` is unsafe in Rust 2024.
+    #[cfg(windows)]
+    #[test]
+    fn windows_app_dir_ignores_a_relative_variable() {
+        const NAME: &str = "tests::windows_app_dir_ignores_a_relative_variable";
+        if std::env::var_os("LEC_APPDIR_CHILD").is_some() {
+            println!("DATA={}", app_dir(AppFolder::Data).display());
+            println!("CONFIG={}", app_dir(AppFolder::Config).display());
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env("LEC_APPDIR_CHILD", "1")
+            .env("LOCALAPPDATA", r"relative\local")
+            .env("APPDATA", r"relative\roaming")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        for key in ["DATA=", "CONFIG="] {
+            // libtest may print the test name first on the same line.
+            let dir = stdout.lines().find_map(|l| l.split_once(key).map(|(_, v)| v)).unwrap_or_else(|| panic!("the child prints {key}: {stdout}"));
+            let dir = Path::new(dir);
+            assert!(dir.is_absolute(), "{key}{}", dir.display());
+            assert!(dir.ends_with("local-email-client"), "{key}{}", dir.display());
+            assert!(!dir.to_string_lossy().contains("relative"), "{key}{}", dir.display());
+        }
+    }
+
     #[test]
     fn line_cap_allows_the_limit_and_refuses_one_more() {
         let line = b"abcdefg\r\n"; // 9 bytes
