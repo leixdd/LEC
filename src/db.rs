@@ -3,7 +3,8 @@
 //! One [`Connection`] per thread (it is not `Sync`): the UI thread opens one, and each
 //! background task opens its own with [`open`] on the same [`Location`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -508,19 +509,49 @@ pub fn reconcile(conn: &Connection, a: &Account) -> Result<usize> {
     Ok(parsed)
 }
 
-/// Renames the account's message files that still carry an older name for their id to the name
-/// [`crate::save_eml`] gives now, and points their rows at the new name. On Windows that is a
-/// name with upper-case letters or a reserved device name (a store from before Windows support,
-/// or copied from another OS): on NTFS such a name can collide with another id's. Elsewhere
-/// names never changed, so nothing is renamed. Only a file whose name decodes to its row's id
-/// is renamed, within its own folder and never over an existing file; a missing file is left
-/// alone. Idempotent. Returns how many files were renamed.
+/// Rows whose files [`rename_legacy_files`] renames in one transaction.
+const RENAME_BATCH: usize = 500;
+
+/// Points the account's rows that still carry an older file name for their id at the name
+/// [`crate::save_eml`] gives now, renaming the file. On Windows that is a name with upper-case
+/// letters or a reserved device name (a store from before Windows support, or copied from
+/// another OS): on NTFS such a name can collide with another id's. Elsewhere names never
+/// changed, so nothing is renamed. Returns how many rows were changed. Idempotent.
+///
+/// A row is changed only when its file name decodes to its id, and:
+/// - its file is on disk under exactly the row's name (NTFS lookups ignore case, so the folder
+///   listing is compared, not a path lookup), nothing is at the new name, and no other row
+///   points at either name (ignoring case: two ids that differed only in case can share one
+///   file in a store from a case-insensitive disk). The file is renamed in its own folder.
+/// - or its file is already at the new name and no other row points there (a rename whose row
+///   update was cut short by a crash): only the row is updated.
+///
+/// Rows are updated in transactions of [`RENAME_BATCH`]. If one fails, the files it renamed go
+/// back under their old names, so files and rows stay in step.
 pub fn rename_legacy_files(conn: &Connection, account: i64) -> Result<usize> {
     let rows: Vec<(i64, String, String)> = {
         let mut st = conn.prepare("SELECT id, uid, path FROM messages WHERE account_id = ?1")?;
         st.query_map([account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_>>()?
     };
-    let mut renamed = 0;
+    // How many rows (of any account) point at each path, case folded.
+    let fold = |p: &Path| p.to_string_lossy().to_lowercase();
+    let mut users: HashMap<String, usize> = HashMap::new();
+    {
+        let mut st = conn.prepare("SELECT path FROM messages")?;
+        for p in st.query_map([], |r| r.get::<_, String>(0))? {
+            *users.entry(fold(Path::new(&p?))).or_default() += 1;
+        }
+    }
+    // Each folder's names exactly as stored on disk, listed once.
+    let mut listings: HashMap<PathBuf, HashSet<OsString>> = HashMap::new();
+    let mut on_disk = |p: &Path| -> bool {
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return false };
+        let names = listings.entry(dir.to_path_buf()).or_insert_with(|| {
+            std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default()
+        });
+        names.contains(name)
+    };
+    let mut plan: Vec<(i64, PathBuf, PathBuf, bool)> = Vec::new();
     for (id, uid, path) in rows {
         let old = PathBuf::from(&path);
         let Some(name) = old.file_name().and_then(|n| n.to_str()) else { continue };
@@ -529,18 +560,53 @@ pub fn rename_legacy_files(conn: &Connection, account: i64) -> Result<usize> {
             continue;
         }
         let new = old.with_file_name(&want);
-        // Never over anything already there (on NTFS a lookup ignores case).
-        if !old.is_file() || std::fs::symlink_metadata(&new).is_ok() || std::fs::rename(&old, &new).is_err() {
+        if users.get(&fold(&old)) != Some(&1) || users.contains_key(&fold(&new)) {
             continue;
         }
-        if let Err(e) = conn.execute("UPDATE messages SET path = ?1 WHERE id = ?2", params![new.to_string_lossy(), id]) {
-            // Keep the row and the file in step: the file goes back under the row's name.
-            std::fs::rename(&new, &old).ok();
-            return Err(e);
+        if on_disk(&old) {
+            // Only a regular file, and never over anything already there.
+            if old.is_file() && std::fs::symlink_metadata(&new).is_err() {
+                plan.push((id, old, new, true));
+            }
+        } else if on_disk(&new) && new.is_file() {
+            plan.push((id, old, new, false));
         }
-        renamed += 1;
     }
-    Ok(renamed)
+    let mut changed = 0;
+    for chunk in plan.chunks(RENAME_BATCH) {
+        let tx = conn.unchecked_transaction()?;
+        let mut moved: Vec<(&Path, &Path)> = Vec::new();
+        let res = apply_renames(&tx, chunk, &mut moved).and_then(|n| tx.commit().map(|()| n));
+        match res {
+            Ok(n) => changed += n,
+            Err(e) => {
+                // The transaction rolled back: every file it renamed goes back under its row's name.
+                for (old, new) in moved.into_iter().rev() {
+                    std::fs::rename(new, old).ok();
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// Renames (where `rename`) and updates the rows of one [`rename_legacy_files`] batch inside
+/// `tx`, recording each file it moved. A file that cannot be renamed (locked, say) keeps its row
+/// as it is, for the next run.
+fn apply_renames<'a>(tx: &Connection, chunk: &'a [(i64, PathBuf, PathBuf, bool)], moved: &mut Vec<(&'a Path, &'a Path)>) -> Result<usize> {
+    let mut n = 0;
+    for (id, old, new, rename) in chunk {
+        if *rename {
+            if std::fs::rename(old, new).is_err() {
+                continue;
+            }
+            moved.push((old, new));
+        }
+        tx.execute("UPDATE messages SET path = ?1 WHERE id = ?2", params![new.to_string_lossy(), id])?;
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// Records the outcome of a fetch. `server_total` and `last_sync` are kept when `None`.
