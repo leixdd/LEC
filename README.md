@@ -1,6 +1,6 @@
 # Local Email Client
 
-A small desktop app for macOS and Arch Linux that downloads mail from POP3 and IMAP accounts and saves each message as a `.eml` file. It also sends plain-text mail over SMTP (Compose, or `n`) and keeps a Sent folder: a copy of each message it sends, plus the server's Sent mailbox for IMAP accounts. HTML mail is shown formatted (a button switches to its plain-text version), with images sent inside the message; remote images stay blocked until you trust their domain from the banner above the message; a trusted domain also covers its subdomains, but a domain shared by many sites (any public suffix, such as `co.uk` or `github.io`) can't be trusted: trust the site itself, such as `example.co.uk` or `user.github.io` (Settings › Images lists and removes trusted domains). It has no attachments, HTML composing, reply or forward.
+A small desktop app for macOS, Arch Linux and Windows 11 (x64) that downloads mail from POP3 and IMAP accounts and saves each message as a `.eml` file. It also sends plain-text mail over SMTP (Compose, or `n`) and keeps a Sent folder: a copy of each message it sends, plus the server's Sent mailbox for IMAP accounts. HTML mail is shown formatted (a button switches to its plain-text version), with images sent inside the message; remote images stay blocked until you trust their domain from the banner above the message; a trusted domain also covers its subdomains, but a domain shared by many sites (any public suffix, such as `co.uk` or `github.io`) can't be trusted: trust the site itself, such as `example.co.uk` or `user.github.io` (Settings › Images lists and removes trusted domains). It has no attachments, HTML composing, reply or forward.
 
 ## Build (macOS)
 
@@ -38,9 +38,32 @@ cd packaging/arch && makepkg -si
 
 On Linux the database is `~/.local/share/local-email-client/mail.db` (`$XDG_DATA_HOME`) and an `accounts.json` to import is read from `~/.config/local-email-client/` (`$XDG_CONFIG_HOME`). `LOCAL_EMAIL_CLIENT_DB` and `LOCAL_EMAIL_CLIENT_CONFIG` override both, as on macOS. Passwords are kept in the Secret Service's default collection (the login keyring), one item per account, with the attributes `xdg:schema dev.rune.Credential` and `service local-email-client:...`; `secret-tool search xdg:schema dev.rune.Credential` lists them. Without a running Secret Service provider, saving an account reports that the password could not be saved. The Download folder button opens the desktop portal's folder chooser; without a portal it shows "Folder dialog failed". On Linux the MCP client config points at the binary you run, for example `/usr/bin/local-email-client`.
 
+## Build and run (Windows 11 x64)
+
+The app draws with Direct3D 12. Build prerequisites:
+
+- [rustup](https://rustup.rs) with the default `x86_64-pc-windows-msvc` host; `rust-toolchain.toml` then fetches the pinned toolchain.
+- The MSVC build tools: Visual Studio 2022 (Community is enough) or the Build Tools for Visual Studio 2022, with the "Desktop development with C++" workload (MSVC x64 compiler and a Windows SDK). SQLite and `ring` are compiled from C.
+- Git (for the `rune` dependency).
+
+To package it as `dist\local-email-client-<version>-windows-x64.zip`, double-click `build.cmd`, or run `build` in cmd, `.\build.cmd` in PowerShell (`.\build.ps1` works too where the execution policy allows scripts), or `./build.sh` in Git Bash. They all make the same zip.
+
+`build.ps1` (which `build.cmd` runs) and `build.sh` find MSVC's `link.exe` themselves:
+- If the first `link.exe` on `PATH` is not MSVC's (Git's own `usr\bin\link.exe` is not a linker) or there is none, they locate Visual Studio with `vswhere` and point cargo at its linker for that run only.
+- No Developer PowerShell is needed, and no setting is changed.
+- Without the MSVC build tools they say so and stop.
+
+To build and start it directly with `cargo run --release`, use PowerShell or cmd. If cargo picks up Git's `link.exe` there (Git's `usr\bin` on `PATH`), use a "Developer PowerShell for VS 2022" or set `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` to MSVC's `link.exe`.
+
+The Windows exe is a GUI app, so double-clicking it opens no console window. Typed in a terminal with arguments (`--help`, `--scene`), it prints to that terminal, but cmd and PowerShell do not wait for a GUI app: the prompt returns at once and the output can appear after it. To wait for it and capture the output:
+- PowerShell: `.\local-email-client.exe --help | Out-String`
+- cmd: `start "" /wait local-email-client.exe --help`
+
+The zip is portable: unzip it anywhere and run `local-email-client.exe`; there is no installer. The database is `%LOCALAPPDATA%\local-email-client\mail.db` and an `accounts.json` to import is read from `%APPDATA%\local-email-client\`. `LOCAL_EMAIL_CLIENT_DB` and `LOCAL_EMAIL_CLIENT_CONFIG` override both, as on macOS. Passwords are kept in Windows Credential Manager (Windows Credentials, generic credentials named `local-email-client:...`). Message files are named so that ids differing only in upper and lower case, and ids such as `CON` or `NUL`, never collide on NTFS; a Download folder copied from macOS or Linux is renamed to these names on the first fetch. The MCP client config points at the `.exe` you run.
+
 ## MCP server (read-only)
 
-LLM agents can read your mail through MCP. `local-email-client --mcp` runs a read-only MCP server over stdio. It opens the database read-only, at `$LOCAL_EMAIL_CLIENT_DB` or the app's `mail.db` (`~/Library/Application Support/local-email-client/` on macOS, `~/.local/share/local-email-client/` on Linux). It has three tools: `list_accounts`, `list_messages` (folder `INBOX` or `SENT`, the app's search syntax, at most 200 results) and `read_message` (headers and text body). Agents cannot send, delete, move, flag or mark mail read.
+LLM agents can read your mail through MCP. `local-email-client --mcp` runs a read-only MCP server over stdio. It opens the database read-only, at `$LOCAL_EMAIL_CLIENT_DB` or the app's `mail.db` (`~/Library/Application Support/local-email-client/` on macOS, `~/.local/share/local-email-client/` on Linux, `%LOCALAPPDATA%\local-email-client\` on Windows). It has three tools: `list_accounts`, `list_messages` (folder `INBOX` or `SENT`, the app's search syntax, at most 200 results) and `read_message` (headers and text body). Agents cannot send, delete, move, flag or mark mail read.
 
 It is off by default. In Settings › MCP, turn it on and tick the accounts agents may read. Then copy the client config shown there into your MCP client, for example:
 

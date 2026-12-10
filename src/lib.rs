@@ -121,12 +121,34 @@ pub fn fmt_unix(secs: i64) -> String {
     format!("{} UTC", fmt_date(&mail_parser::DateTime::from_timestamp(secs)))
 }
 
+/// Whether message file names must also be distinct on a case-insensitive file system that
+/// reserves device names (Windows): upper-case letters are hex-encoded, and so is the first
+/// byte of a reserved name. Elsewhere names stay as they always were.
+const PORTABLE_FILE_NAMES: bool = cfg!(windows);
+
+/// Windows device names, reserved as a file name stem in any case and with any extension.
+const RESERVED_STEMS: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4",
+    "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 /// File name for a message id: ASCII letters, digits and `-` kept, every other byte
-/// written as `_xx` hex. Injective, and never contains a path separator or `..`.
-fn file_name(id: &str) -> String {
+/// written as `_xx` hex (upper-case letters and reserved device names too on Windows, see
+/// [`file_name_for`]). Injective, and never contains a path separator or `..`.
+pub(crate) fn file_name(id: &str) -> String {
+    file_name_for(id, PORTABLE_FILE_NAMES)
+}
+
+/// [`file_name`], with `portable` choosing the Windows-safe form: upper-case ASCII letters are
+/// written as `_xx` too (so ids differing only in case get different names on NTFS), and a
+/// reserved device name (`CON`, `nul`, `COM1`, ...) has its first byte written as `_xx`. Both
+/// forms decode with [`uid_from_file_name`].
+fn file_name_for(id: &str, portable: bool) -> String {
+    let reserved = portable && RESERVED_STEMS.iter().any(|r| r.eq_ignore_ascii_case(id));
     let mut s = String::with_capacity(id.len() + 4);
-    for b in id.bytes() {
-        if b.is_ascii_alphanumeric() || b == b'-' {
+    for (i, b) in id.bytes().enumerate() {
+        let keep = (b.is_ascii_alphanumeric() || b == b'-') && !(portable && b.is_ascii_uppercase()) && !(reserved && i == 0);
+        if keep {
             s.push(b as char);
         } else {
             s.push_str(&format!("_{b:02x}"));
@@ -288,23 +310,84 @@ impl Account {
 
 /// `$LOCAL_EMAIL_CLIENT_CONFIG`, or `accounts.json` in the app's config folder
 /// (`~/Library/Application Support/local-email-client` on macOS,
-/// `$XDG_CONFIG_HOME/local-email-client` or `~/.config/local-email-client` on Linux).
+/// `$XDG_CONFIG_HOME/local-email-client` or `~/.config/local-email-client` on Linux,
+/// `%APPDATA%\local-email-client` on Windows).
 pub fn config_path() -> PathBuf {
     if let Some(p) = std::env::var_os("LOCAL_EMAIL_CLIENT_CONFIG") {
         return p.into();
     }
-    app_dir("XDG_CONFIG_HOME", ".config").join("accounts.json")
+    app_dir(AppFolder::Config).join("accounts.json")
 }
 
-/// The app's folder: `~/Library/Application Support/local-email-client` on macOS; elsewhere
-/// `local-email-client` under `$<xdg_var>`, or under `~/<fallback>` when that is unset or not
-/// absolute (the XDG Base Directory rules).
-pub fn app_dir(xdg_var: &str, fallback: &str) -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    if cfg!(target_os = "macos") {
-        return home.join("Library/Application Support/local-email-client");
+/// Which of the app's folders [`app_dir`] names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AppFolder {
+    /// Settings (`accounts.json`): `$XDG_CONFIG_HOME` on Linux, the roaming `%APPDATA%` on Windows.
+    Config,
+    /// The mail database: `$XDG_DATA_HOME` on Linux, the machine-local `%LOCALAPPDATA%` on Windows.
+    Data,
+}
+
+/// The app's folder: `~/Library/Application Support/local-email-client` on macOS (both kinds);
+/// on Windows `local-email-client` under `%APPDATA%` (config) or `%LOCALAPPDATA%` (data), or
+/// the same Known Folder when the variable is unset or not absolute; elsewhere
+/// `local-email-client` under `$XDG_CONFIG_HOME` / `$XDG_DATA_HOME`, or under `~/.config` /
+/// `~/.local/share` when that is unset or not absolute (the XDG Base Directory rules).
+pub fn app_dir(kind: AppFolder) -> PathBuf {
+    #[cfg(windows)]
+    {
+        windows_app_dir(kind)
     }
-    xdg_dir(&home, std::env::var_os(xdg_var).map(PathBuf::from), fallback)
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        if cfg!(target_os = "macos") {
+            return home.join("Library/Application Support/local-email-client");
+        }
+        let (xdg_var, fallback) = match kind {
+            AppFolder::Config => ("XDG_CONFIG_HOME", ".config"),
+            AppFolder::Data => ("XDG_DATA_HOME", ".local/share"),
+        };
+        xdg_dir(&home, std::env::var_os(xdg_var).map(PathBuf::from), fallback)
+    }
+}
+
+/// `local-email-client` under `%APPDATA%` / `%LOCALAPPDATA%` when absolute, else under the
+/// Known Folder they normally name (`FOLDERID_RoamingAppData` / `FOLDERID_LocalAppData`).
+/// Never relative: with neither, there is nowhere safe to keep mail, so it panics.
+#[cfg(windows)]
+fn windows_app_dir(kind: AppFolder) -> PathBuf {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData};
+    let (var, id) = match kind {
+        AppFolder::Config => ("APPDATA", &FOLDERID_RoamingAppData),
+        AppFolder::Data => ("LOCALAPPDATA", &FOLDERID_LocalAppData),
+    };
+    let base = std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).or_else(|| known_folder(id));
+    match base {
+        Some(base) => base.join("local-email-client"),
+        None => panic!("Could not find the {var} folder: neither %{var}% nor the Known Folder is set"),
+    }
+}
+
+/// The path of a Known Folder (`SHGetKnownFolderPath`), when it is absolute.
+#[cfg(windows)]
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+    let mut p: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `id` is a valid GUID and `p` receives a CoTaskMemAlloc'd, NUL-terminated string
+    // (or null), which is freed below in every case.
+    let hr = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) };
+    let path = (hr >= 0 && !p.is_null()).then(|| {
+        // SAFETY: on success `p` points at a NUL-terminated UTF-16 string.
+        let len = unsafe { (0..).take_while(|&i| *p.add(i) != 0).count() };
+        // SAFETY: `len` u16s before the NUL are readable.
+        PathBuf::from(std::ffi::OsString::from_wide(unsafe { std::slice::from_raw_parts(p, len) }))
+    });
+    // SAFETY: `p` came from SHGetKnownFolderPath (CoTaskMemFree accepts null).
+    unsafe { CoTaskMemFree(p as *const std::ffi::c_void) };
+    path.filter(|p| p.is_absolute())
 }
 
 /// `local-email-client` under `xdg` when it is absolute, else under `home/fallback`.
@@ -993,13 +1076,75 @@ mod tests {
     }
 
     #[test]
+    fn portable_file_names_encode_upper_case_and_device_names_and_decode_back() {
+        let cases = [
+            ("abc", "abc.eml", "abc.eml"),
+            ("AbC", "AbC.eml", "_41b_43.eml"),
+            ("uid/1", "uid_2f1.eml", "uid_2f1.eml"),
+            ("con", "con.eml", "_63on.eml"),
+            ("CON", "CON.eml", "_43_4f_4e.eml"),
+            ("Lpt9", "Lpt9.eml", "_4cpt9.eml"),
+            ("com10", "com10.eml", "com10.eml"),
+            ("console", "console.eml", "console.eml"),
+            ("nul.x", "nul_2ex.eml", "nul_2ex.eml"),
+        ];
+        for (id, unix, windows) in cases {
+            assert_eq!(file_name_for(id, false), unix, "{id}");
+            assert_eq!(file_name_for(id, true), windows, "{id}");
+            assert_eq!(uid_from_file_name(unix).as_deref(), Some(id));
+            assert_eq!(uid_from_file_name(windows).as_deref(), Some(id));
+        }
+        // Distinct even where case is ignored.
+        let mut lower: Vec<String> = ["a", "A", "ab", "aB", "Ab", "AB"].iter().map(|id| file_name_for(id, true).to_lowercase()).collect();
+        lower.sort();
+        lower.dedup();
+        assert_eq!(lower.len(), 6);
+        assert_eq!(file_name("AbC"), file_name_for("AbC", cfg!(windows)));
+    }
+
+    #[test]
     fn xdg_dir_uses_an_absolute_variable_or_the_home_fallback() {
-        let home = Path::new("/home/me");
-        assert_eq!(xdg_dir(home, Some("/x/data".into()), ".local/share"), Path::new("/x/data/local-email-client"));
-        assert_eq!(xdg_dir(home, None, ".local/share"), Path::new("/home/me/.local/share/local-email-client"));
+        // An absolute root on this OS (`/x` is not absolute on Windows).
+        let root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
+        let home = root.join("home/me");
+        let data = root.join("x/data");
+        assert_eq!(xdg_dir(&home, Some(data.clone()), ".local/share"), data.join("local-email-client"));
+        assert_eq!(xdg_dir(&home, None, ".local/share"), home.join(".local/share/local-email-client"));
         // A relative or empty value is ignored, as the XDG Base Directory spec says.
-        assert_eq!(xdg_dir(home, Some("rel".into()), ".config"), Path::new("/home/me/.config/local-email-client"));
-        assert_eq!(xdg_dir(home, Some("".into()), ".config"), Path::new("/home/me/.config/local-email-client"));
+        assert_eq!(xdg_dir(&home, Some("rel".into()), ".config"), home.join(".config/local-email-client"));
+        assert_eq!(xdg_dir(&home, Some("".into()), ".config"), home.join(".config/local-email-client"));
+    }
+
+    /// On Windows a relative %LOCALAPPDATA% or %APPDATA% is ignored, as a relative XDG variable
+    /// is: the folder is under the Known Folder, absolute, never under the working folder. Runs
+    /// in a child process of this test binary, because the environment is process-wide and
+    /// `set_var` is unsafe in Rust 2024.
+    #[cfg(windows)]
+    #[test]
+    fn windows_app_dir_ignores_a_relative_variable() {
+        const NAME: &str = "tests::windows_app_dir_ignores_a_relative_variable";
+        if std::env::var_os("LEC_APPDIR_CHILD").is_some() {
+            println!("DATA={}", app_dir(AppFolder::Data).display());
+            println!("CONFIG={}", app_dir(AppFolder::Config).display());
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env("LEC_APPDIR_CHILD", "1")
+            .env("LOCALAPPDATA", r"relative\local")
+            .env("APPDATA", r"relative\roaming")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        for key in ["DATA=", "CONFIG="] {
+            // libtest may print the test name first on the same line.
+            let dir = stdout.lines().find_map(|l| l.split_once(key).map(|(_, v)| v)).unwrap_or_else(|| panic!("the child prints {key}: {stdout}"));
+            let dir = Path::new(dir);
+            assert!(dir.is_absolute(), "{key}{}", dir.display());
+            assert!(dir.ends_with("local-email-client"), "{key}{}", dir.display());
+            assert!(!dir.to_string_lossy().contains("relative"), "{key}{}", dir.display());
+        }
     }
 
     #[test]

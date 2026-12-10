@@ -63,10 +63,19 @@ impl Fixture {
 /// Runs the server with `--mcp`, writes each value as one line on stdin, closes stdin, and
 /// returns every stdout line parsed as JSON. Panics if the server does not exit on its own.
 fn run_server(fx: &Fixture, lines: &[Value]) -> Vec<Value> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_local-email-client"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_local-email-client"));
+    cmd.env("LOCAL_EMAIL_CLIENT_DB", fx.db_path());
+    run_command(fx, cmd, lines)
+}
+
+/// [`run_server`] with `cmd`, which may set or leave out `LOCAL_EMAIL_CLIENT_DB`.
+fn run_command(fx: &Fixture, mut cmd: Command, lines: &[Value]) -> Vec<Value> {
+    let mut child = cmd
         .arg("--mcp")
-        .env("LOCAL_EMAIL_CLIENT_DB", fx.db_path())
         .env("HOME", fx.dir().join("home"))
+        // Windows: app data folders under the scratch directory, never the real ones.
+        .env("LOCALAPPDATA", fx.dir().join("home"))
+        .env("APPDATA", fx.dir().join("home"))
         .env_remove("LOCAL_EMAIL_CLIENT_CONFIG")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -676,4 +685,40 @@ fn reading_mail_changes_no_row_and_write_tools_are_refused() {
     let a1 = listed.as_array().unwrap().iter().find(|m| m["id"] == s.a1).unwrap();
     assert_eq!(a1["read"], false);
     assert_eq!(snapshot(&conn), before, "the MCP calls changed the database");
+}
+
+// ---------- Data location ----------
+
+/// Without `LOCAL_EMAIL_CLIENT_DB`, the server reads `mail.db` in the app's data folder:
+/// `%LOCALAPPDATA%\local-email-client` on Windows, never a path relative to the working folder.
+#[test]
+fn without_the_override_the_server_reads_the_app_data_folder() {
+    let fx = Fixture::new("data-location");
+    let home = fx.dir().join("home");
+    let data = if cfg!(windows) {
+        home.join("local-email-client")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/local-email-client")
+    } else {
+        home.join(".local/share/local-email-client")
+    };
+    let conn = db::open(data.join("mail.db").to_str().unwrap()).unwrap();
+    let s = seed(&fx, &conn);
+    enable(&conn, &s);
+    drop(conn);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_local-email-client"));
+    // A working folder with no mail.db: a relative path would find nothing there.
+    cmd.current_dir(fx.dir()).env_remove("LOCAL_EMAIL_CLIENT_DB").env_remove("XDG_DATA_HOME");
+    let resps = run_command(
+        &fx,
+        cmd,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "mcp-test", "version": "0.0.0"}}}),
+            call(2, "list_accounts", json!({})),
+        ],
+    );
+    let accounts = tool_ok(reply(&resps, 2));
+    assert_eq!(accounts.as_array().map(Vec::len), Some(2), "alice and carol from {}: {accounts}", data.display());
+    assert!(!fx.dir().join("mail.db").exists(), "no database next to the working folder");
 }

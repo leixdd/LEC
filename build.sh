@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds a release binary and packages it as "dist/Local Email Client.app" (ad-hoc signed).
 # On Linux (Arch): checks the pacman packages, builds, and stages the binary and its .desktop
-# entry in dist/linux.
+# entry in dist/linux. On Windows (Git Bash): builds and zips the exe and README as
+# dist/local-email-client-<version>-windows-x64.zip (build.ps1 does the same from PowerShell).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -9,6 +10,32 @@ NAME="Local Email Client"
 EXE="local-email-client"
 APP="dist/$NAME.app"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*)
+    # Windows (Git Bash, MSYS2 or Cygwin): a portable zip of the exe and the README, as
+    # build.ps1 makes. Needs the MSVC build tools (see README). Git's /usr/bin/link.exe is not
+    # the MSVC linker: when it comes first on PATH, cargo is pointed at the MSVC one.
+    if [ -z "${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER:-}" ] && [ "$(command -v link.exe || true)" = "/usr/bin/link.exe" ]; then
+      VSWHERE="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+      if [ -x "$VSWHERE" ]; then
+        LINKER="$("$VSWHERE" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC/Tools/MSVC/*/bin/Hostx64/x64/link.exe' | tr -d '\r' | tail -n 1)"
+        [ -z "$LINKER" ] || export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$LINKER"
+      fi
+    fi
+    cargo build --release
+
+    DIST="dist/windows"
+    ZIP="dist/$EXE-$VERSION-windows-x64.zip"
+    rm -rf "$DIST" "$ZIP"
+    mkdir -p "$DIST"
+    cp "target/release/$EXE.exe" "$DIST/$EXE.exe"
+    cp README.md "$DIST/README.md"
+    powershell.exe -NoProfile -NonInteractive -Command "Compress-Archive -Path '$DIST/*' -DestinationPath '$ZIP' -Force"
+    echo "Built $DIST/$EXE.exe and $ZIP ($VERSION)"
+    exit 0
+    ;;
+esac
 
 if [ "$(uname -s)" = "Linux" ]; then
   # Build tools and the libraries the app loads at run time. Lists what is missing, installs nothing.

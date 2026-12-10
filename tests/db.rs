@@ -175,6 +175,186 @@ fn reconcile_imports_existing_files_once_and_leaves_them() {
     assert_eq!((rows[0].from_name.as_str(), rows[0].subject.as_str()), ("Alice", "Hello"));
 }
 
+/// Ids that differ only in case, and reserved device names, get distinct files that read back
+/// as their own message (NTFS ignores case and refuses `CON`). Not on macOS, whose default APFS
+/// also ignores case but whose names are unchanged (see `file_name_for`).
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn ids_differing_in_case_or_named_like_a_device_get_their_own_files() {
+    let s = Scratch::new("case-ids");
+    let folder = s.0.join("mail");
+    let ids = ["AbC", "abc", "ABC", "con", "CON", "Nul", "com1", "lpt9", "aux-1"];
+    let paths: Vec<PathBuf> = ids.iter().map(|id| save_eml(&folder, id, id.as_bytes()).unwrap()).collect();
+    for (id, path) in ids.iter().zip(&paths) {
+        assert_eq!(fs::read(path).unwrap(), id.as_bytes(), "{id} reads back another message from {}", path.display());
+        assert!(is_downloaded(&folder, id));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(local_email_client::uid_from_file_name(name).as_deref(), Some(*id), "{name} decodes to {id}");
+    }
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), ids.len(), "one file per id");
+}
+
+/// Writes `raw` as `<folder>/<name>` (a file name an older version gave) and inserts its row.
+fn legacy_file(conn: &Connection, account: i64, folder: &Path, name: &str, uid: &str, raw: &[u8]) -> PathBuf {
+    fs::create_dir_all(folder).unwrap();
+    let path = folder.join(name);
+    fs::write(&path, raw).unwrap();
+    assert!(db::insert_message(conn, account, uid, &path, raw).unwrap());
+    path
+}
+
+fn row_path(conn: &Connection, account: i64, uid: &str) -> PathBuf {
+    let p: String = conn
+        .query_row("SELECT path FROM messages WHERE account_id = ?1 AND uid = ?2", rusqlite::params![account, uid], |r| r.get(0))
+        .unwrap();
+    PathBuf::from(p)
+}
+
+#[test]
+fn legacy_file_names_are_renamed_once_and_rows_follow() {
+    let s = Scratch::new("legacy-names");
+    let folder = s.0.join("mail");
+    let conn = s.db();
+    let mut a = account("me@example.com", Protocol::Imap, &folder);
+    a.id = db::insert_account(&conn, &a).unwrap();
+    let upper = eml("u@x", "a@example.com", "Upper", "Tue, 1 Dec 2026 10:00:00 +0000", "U");
+    // Names as macOS and Linux write them: letters kept as they are.
+    let old_upper = legacy_file(&conn, a.id, &folder, "Ab1.eml", "Ab1", &upper);
+    legacy_file(&conn, a.id, &folder, "sent-x.eml", "sent-x", &eml("l@x", "a@example.com", "Lower", "Tue, 1 Dec 2026 11:00:00 +0000", "L"));
+    legacy_file(&conn, a.id, &folder, "42.eml", "42", &eml("d@x", "a@example.com", "Digits", "Tue, 1 Dec 2026 12:00:00 +0000", "D"));
+    // A row whose file is gone, and one whose file name is not its uid's: both left alone.
+    let gone = eml("g@x", "a@example.com", "Gone", "Tue, 1 Dec 2026 13:00:00 +0000", "G");
+    assert!(db::insert_message(&conn, a.id, "Gone", &folder.join("Gone.eml"), &gone).unwrap());
+    let foreign = legacy_file(&conn, a.id, &folder, "Other.eml", "Mine", &eml("f@x", "a@example.com", "F", "Tue, 1 Dec 2026 14:00:00 +0000", "F"));
+
+    let renamed = db::rename_legacy_files(&conn, a.id).unwrap();
+    if cfg!(windows) {
+        assert_eq!(renamed, 1, "only Ab1.eml has an older name");
+        let new = folder.join("_41b1.eml");
+        assert_eq!(row_path(&conn, a.id, "Ab1"), new, "the row follows the file");
+        assert_eq!(fs::read(&new).unwrap(), upper, "the file keeps its bytes");
+        assert!(!old_upper.exists());
+        assert!(is_downloaded(&folder, "Ab1"));
+    } else {
+        assert_eq!(renamed, 0, "names never changed outside Windows");
+        assert_eq!(row_path(&conn, a.id, "Ab1"), old_upper);
+    }
+    for (uid, name) in [("sent-x", "sent-x.eml"), ("42", "42.eml"), ("Gone", "Gone.eml")] {
+        assert_eq!(row_path(&conn, a.id, uid), folder.join(name), "{uid} keeps its name");
+    }
+    assert_eq!(row_path(&conn, a.id, "Mine"), foreign);
+    assert!(foreign.is_file());
+    // Idempotent: nothing left to rename, and reconcile finds no new file.
+    assert_eq!(db::rename_legacy_files(&conn, a.id).unwrap(), 0);
+    assert_eq!(db::reconcile(&conn, &a).unwrap(), 0);
+}
+
+#[test]
+fn a_legacy_file_is_never_renamed_over_an_existing_file() {
+    let s = Scratch::new("legacy-clash");
+    let folder = s.0.join("mail");
+    let conn = s.db();
+    let mut a = account("me@example.com", Protocol::Imap, &folder);
+    a.id = db::insert_account(&conn, &a).unwrap();
+    let raw = eml("u@x", "a@example.com", "Upper", "Tue, 1 Dec 2026 10:00:00 +0000", "U");
+    let old = legacy_file(&conn, a.id, &folder, "Ab.eml", "Ab", &raw);
+    // Something already has today's name (`_41b.eml` on Windows).
+    let taken = folder.join("_41b.eml");
+    fs::write(&taken, b"someone else's").unwrap();
+    assert_eq!(db::rename_legacy_files(&conn, a.id).unwrap(), 0);
+    assert_eq!(row_path(&conn, a.id, "Ab"), old);
+    assert_eq!(fs::read(&old).unwrap(), raw);
+    assert_eq!(fs::read(&taken).unwrap(), b"someone else's");
+}
+
+/// A crash between renaming a file and updating its row leaves the row on the old name and the
+/// file on the new one: the next run only updates the row (unless another row has that name).
+#[test]
+fn a_rename_cut_short_before_its_row_update_is_completed() {
+    let s = Scratch::new("legacy-crash");
+    let folder = s.0.join("mail");
+    fs::create_dir_all(&folder).unwrap();
+    let conn = s.db();
+    let mut a = account("me@example.com", Protocol::Imap, &folder);
+    a.id = db::insert_account(&conn, &a).unwrap();
+    let raw = eml("u@x", "a@example.com", "Upper", "Tue, 1 Dec 2026 10:00:00 +0000", "U");
+    // Row on the legacy name, file already under today's Windows name.
+    assert!(db::insert_message(&conn, a.id, "Ab", &folder.join("Ab.eml"), &raw).unwrap());
+    fs::write(folder.join("_41b.eml"), &raw).unwrap();
+    // Same, but another row already points at the new name: left alone.
+    let other = eml("c@x", "a@example.com", "Cd", "Tue, 1 Dec 2026 11:00:00 +0000", "C");
+    assert!(db::insert_message(&conn, a.id, "Cd", &folder.join("Cd.eml"), &other).unwrap());
+    let claimed = legacy_file(&conn, a.id, &folder, "_43d.eml", "not-cd", &eml("n@x", "a@example.com", "N", "Tue, 1 Dec 2026 12:00:00 +0000", "N"));
+
+    let changed = db::rename_legacy_files(&conn, a.id).unwrap();
+    if cfg!(windows) {
+        assert_eq!(changed, 1, "only Ab's row is completed");
+        assert_eq!(row_path(&conn, a.id, "Ab"), folder.join("_41b.eml"));
+        assert_eq!(fs::read(folder.join("_41b.eml")).unwrap(), raw, "the file is not touched");
+    } else {
+        assert_eq!(changed, 0, "names never changed outside Windows");
+        assert_eq!(row_path(&conn, a.id, "Ab"), folder.join("Ab.eml"));
+    }
+    assert_eq!(row_path(&conn, a.id, "Cd"), folder.join("Cd.eml"), "another row has _43d.eml");
+    assert_eq!(row_path(&conn, a.id, "not-cd"), claimed);
+    assert_eq!(db::rename_legacy_files(&conn, a.id).unwrap(), 0, "idempotent");
+}
+
+/// A store from a case-insensitive disk (macOS) can have rows `a` and `A` sharing one file, and
+/// a row whose name differs in case from the file on disk. Neither file is moved: a lookup on
+/// NTFS would find it, but the folder listing does not have the row's exact name.
+#[test]
+fn a_file_shared_by_ids_differing_in_case_or_named_in_another_case_is_never_moved() {
+    let s = Scratch::new("legacy-shared");
+    let folder = s.0.join("mail");
+    let conn = s.db();
+    let mut a = account("me@example.com", Protocol::Imap, &folder);
+    a.id = db::insert_account(&conn, &a).unwrap();
+    let lower = eml("l@x", "a@example.com", "Lower", "Tue, 1 Dec 2026 10:00:00 +0000", "L");
+    let shared = legacy_file(&conn, a.id, &folder, "a.eml", "a", &lower);
+    // Row `A` on `A.eml`, which on a case-insensitive disk is `a.eml`: not written separately.
+    let upper = eml("u@x", "a@example.com", "Upper", "Tue, 1 Dec 2026 11:00:00 +0000", "U");
+    assert!(db::insert_message(&conn, a.id, "A", &folder.join("A.eml"), &upper).unwrap());
+    // Row `Bc` on `Bc.eml`, but the disk has `bc.eml` (no row of its own).
+    let bc = eml("b@x", "a@example.com", "Bc", "Tue, 1 Dec 2026 12:00:00 +0000", "B");
+    fs::write(folder.join("bc.eml"), &bc).unwrap();
+    assert!(db::insert_message(&conn, a.id, "Bc", &folder.join("Bc.eml"), &bc).unwrap());
+
+    assert_eq!(db::rename_legacy_files(&conn, a.id).unwrap(), 0);
+    assert_eq!(row_path(&conn, a.id, "a"), shared);
+    assert_eq!(row_path(&conn, a.id, "A"), folder.join("A.eml"));
+    assert_eq!(row_path(&conn, a.id, "Bc"), folder.join("Bc.eml"));
+    assert_eq!(fs::read(&shared).unwrap(), lower, "the shared file keeps its name and bytes");
+    assert_eq!(fs::read(folder.join("bc.eml")).unwrap(), bc);
+    assert!(!folder.join("_41.eml").exists() && !folder.join("_42c.eml").exists());
+}
+
+/// A large store is renamed in several transactions, every row following its file.
+#[test]
+fn many_legacy_files_are_renamed_in_batches() {
+    let s = Scratch::new("legacy-many");
+    let folder = s.0.join("mail");
+    let conn = s.db();
+    let mut a = account("me@example.com", Protocol::Pop3, &folder);
+    a.id = db::insert_account(&conn, &a).unwrap();
+    let n = 1100;
+    let tx = conn.unchecked_transaction().unwrap();
+    for i in 0..n {
+        let raw = eml(&format!("m{i}@x"), "a@example.com", "S", "Tue, 1 Dec 2026 10:00:00 +0000", "b");
+        legacy_file(&tx, a.id, &folder, &format!("U{i}.eml"), &format!("U{i}"), &raw);
+    }
+    tx.commit().unwrap();
+    let changed = db::rename_legacy_files(&conn, a.id).unwrap();
+    let want = |i: usize| folder.join(if cfg!(windows) { format!("_55{i}.eml") } else { format!("U{i}.eml") });
+    assert_eq!(changed, if cfg!(windows) { n } else { 0 });
+    for i in [0, 499, 500, 1099] {
+        assert_eq!(row_path(&conn, a.id, &format!("U{i}")), want(i));
+        assert!(want(i).is_file());
+    }
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), n, "no file lost or added");
+    assert_eq!(db::rename_legacy_files(&conn, a.id).unwrap(), 0);
+}
+
 // ---------- Dedupe and soft delete ----------
 
 #[test]
@@ -709,8 +889,13 @@ fn only_listed_files_inside_the_folder_are_deleted() {
         fs::write(folder.join(f), b"x").unwrap();
     }
     fs::write(outside.join("9.eml"), b"x").unwrap();
+    // A symlink pointing outside. Windows allows one only with Developer Mode or as admin:
+    // without it the link is simply not there (and not listed as kept).
     #[cfg(unix)]
-    std::os::unix::fs::symlink(outside.join("9.eml"), folder.join("link.eml")).unwrap();
+    let linked = std::os::unix::fs::symlink(outside.join("9.eml"), folder.join("link.eml")).is_ok();
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(outside.join("9.eml"), folder.join("link.eml")).is_ok();
+    assert!(linked || cfg!(windows), "could not create the symlink");
     let listed = [
         folder.join("1.eml"),
         folder.join("2.eml"),
@@ -726,12 +911,12 @@ fn only_listed_files_inside_the_folder_are_deleted() {
     for gone in ["1.eml", "2.eml", "2.eml.part", "sub/3.eml"] {
         assert!(!folder.join(gone).exists(), "{gone} should be deleted");
     }
-    for kept in ["foreign.eml", "notes.txt", "link.eml"] {
+    for kept in ["foreign.eml", "notes.txt", "link.eml"].into_iter().filter(|k| linked || *k != "link.eml") {
         assert!(fs::symlink_metadata(folder.join(kept)).is_ok(), "{kept} must survive");
     }
     assert!(folder.is_dir() && folder.join("sub").is_dir(), "folders are never removed");
     assert!(outside.join("9.eml").is_file(), "a file outside the folder is never deleted");
-    assert_eq!(problems.iter().filter(|p| p.starts_with("Kept")).count(), 4, "{problems:?}");
+    assert_eq!(problems.iter().filter(|p| p.starts_with("Kept")).count(), if linked { 4 } else { 3 }, "{problems:?}");
     // A missing folder is not an error, and deletes nothing.
     assert_eq!(local_email_client::delete_message_files(&s.0.join("nope"), &listed).0, 0);
 }

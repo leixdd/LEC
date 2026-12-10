@@ -3,7 +3,8 @@
 //! One [`Connection`] per thread (it is not `Sync`): the UI thread opens one, and each
 //! background task opens its own with [`open`] on the same [`Location`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -126,13 +127,14 @@ pub fn default_location() -> Location {
 
 /// `$LOCAL_EMAIL_CLIENT_DB`, or `mail.db` in the app's data folder
 /// (`~/Library/Application Support/local-email-client` on macOS,
-/// `$XDG_DATA_HOME/local-email-client` or `~/.local/share/local-email-client` on Linux),
+/// `$XDG_DATA_HOME/local-email-client` or `~/.local/share/local-email-client` on Linux,
+/// `%LOCALAPPDATA%\local-email-client` on Windows),
 /// headless or not (the `--mcp` server always reads the real database).
 pub fn file_location() -> Location {
     if let Some(p) = std::env::var_os("LOCAL_EMAIL_CLIENT_DB") {
         return p.to_string_lossy().into_owned();
     }
-    crate::app_dir("XDG_DATA_HOME", ".local/share").join("mail.db").to_string_lossy().into_owned()
+    crate::app_dir(crate::AppFolder::Data).join("mail.db").to_string_lossy().into_owned()
 }
 
 /// Opens the database at `loc` read-only: no file is created and no schema is migrated.
@@ -507,6 +509,119 @@ pub fn reconcile(conn: &Connection, a: &Account) -> Result<usize> {
     Ok(parsed)
 }
 
+/// Rows whose files [`rename_legacy_files`] renames in one transaction.
+const RENAME_BATCH: usize = 500;
+
+/// Points the account's rows that still carry an older file name for their id at the name
+/// [`crate::save_eml`] gives now, renaming the file. On Windows that is a name with upper-case
+/// letters or a reserved device name (a store from before Windows support, or copied from
+/// another OS): on NTFS such a name can collide with another id's. Elsewhere names never
+/// changed, so nothing is renamed. Returns how many rows were changed. Idempotent, and cheap
+/// once done: an account with no older name left returns before any other query or disk access.
+///
+/// A row is changed only when its file name decodes to its id, and:
+/// - its file is on disk under exactly the row's name (NTFS lookups ignore case, so the folder
+///   listing is compared, not a path lookup), nothing is at the new name, and no other row
+///   points at either name (ignoring case: two ids that differed only in case can share one
+///   file in a store from a case-insensitive disk). The file is renamed in its own folder.
+/// - or its file is already at the new name and no other row points there (a rename whose row
+///   update was cut short by a crash): only the row is updated.
+///
+/// Rows are updated in transactions of [`RENAME_BATCH`]. If one fails, the files it renamed go
+/// back under their old names, so files and rows stay in step.
+pub fn rename_legacy_files(conn: &Connection, account: i64) -> Result<usize> {
+    // Candidates: rows whose file name decodes to their id but is not today's name. After the
+    // first migration there are none, and a fetch stops here without touching other accounts'
+    // rows or the disk.
+    let candidates: Vec<(i64, PathBuf, PathBuf)> = {
+        let mut st = conn.prepare("SELECT id, uid, path FROM messages WHERE account_id = ?1")?;
+        let rows = st.query_map([account], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, uid, path) = row?;
+            let old = PathBuf::from(&path);
+            let Some(name) = old.file_name().and_then(|n| n.to_str()) else { continue };
+            let want = crate::file_name(&uid);
+            if name == want || crate::uid_from_file_name(name).as_deref() != Some(uid.as_str()) {
+                continue;
+            }
+            let new = old.with_file_name(&want);
+            out.push((id, old, new));
+        }
+        out
+    };
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    // How many rows (of any account) point at each path, case folded.
+    let fold = |p: &Path| p.to_string_lossy().to_lowercase();
+    let mut users: HashMap<String, usize> = HashMap::new();
+    {
+        let mut st = conn.prepare("SELECT path FROM messages")?;
+        for p in st.query_map([], |r| r.get::<_, String>(0))? {
+            *users.entry(fold(Path::new(&p?))).or_default() += 1;
+        }
+    }
+    // Each folder's names exactly as stored on disk, listed once.
+    let mut listings: HashMap<PathBuf, HashSet<OsString>> = HashMap::new();
+    let mut on_disk = |p: &Path| -> bool {
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return false };
+        let names = listings.entry(dir.to_path_buf()).or_insert_with(|| {
+            std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default()
+        });
+        names.contains(name)
+    };
+    let mut plan: Vec<(i64, PathBuf, PathBuf, bool)> = Vec::new();
+    for (id, old, new) in candidates {
+        if users.get(&fold(&old)) != Some(&1) || users.contains_key(&fold(&new)) {
+            continue;
+        }
+        if on_disk(&old) {
+            // Only a regular file, and never over anything already there.
+            if old.is_file() && std::fs::symlink_metadata(&new).is_err() {
+                plan.push((id, old, new, true));
+            }
+        } else if on_disk(&new) && new.is_file() {
+            plan.push((id, old, new, false));
+        }
+    }
+    let mut changed = 0;
+    for chunk in plan.chunks(RENAME_BATCH) {
+        let tx = conn.unchecked_transaction()?;
+        let mut moved: Vec<(&Path, &Path)> = Vec::new();
+        let res = apply_renames(&tx, chunk, &mut moved).and_then(|n| tx.commit().map(|()| n));
+        match res {
+            Ok(n) => changed += n,
+            Err(e) => {
+                // The transaction rolled back: every file it renamed goes back under its row's name.
+                for (old, new) in moved.into_iter().rev() {
+                    std::fs::rename(new, old).ok();
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// Renames (where `rename`) and updates the rows of one [`rename_legacy_files`] batch inside
+/// `tx`, recording each file it moved. A file that cannot be renamed (locked, say) keeps its row
+/// as it is, for the next run.
+fn apply_renames<'a>(tx: &Connection, chunk: &'a [(i64, PathBuf, PathBuf, bool)], moved: &mut Vec<(&'a Path, &'a Path)>) -> Result<usize> {
+    let mut n = 0;
+    for (id, old, new, rename) in chunk {
+        if *rename {
+            if std::fs::rename(old, new).is_err() {
+                continue;
+            }
+            moved.push((old, new));
+        }
+        tx.execute("UPDATE messages SET path = ?1 WHERE id = ?2", params![new.to_string_lossy(), id])?;
+        n += 1;
+    }
+    Ok(n)
+}
+
 /// Records the outcome of a fetch. `server_total` and `last_sync` are kept when `None`.
 pub fn set_sync_result(conn: &Connection, account: i64, server_total: Option<i64>, last_sync: Option<i64>, last_error: Option<&str>) -> Result<()> {
     conn.execute("INSERT OR IGNORE INTO account_stats(account_id) VALUES (?1)", [account])?;
@@ -872,6 +987,7 @@ pub struct Disk {
 
 /// The volume holding `path`, from `statvfs`.
 // The statvfs field types differ by platform (u32 block counts on macOS), hence the casts.
+#[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
 pub fn disk_space(path: &Path) -> std::io::Result<Disk> {
     use std::os::unix::ffi::OsStrExt;
@@ -886,6 +1002,23 @@ pub fn disk_space(path: &Path) -> std::io::Result<Disk> {
     let block = st.f_frsize as u64;
     let total = st.f_blocks as u64 * block;
     Ok(Disk { total, used: total.saturating_sub(st.f_bfree as u64 * block), free: st.f_bavail as u64 * block })
+}
+
+/// The volume holding `path` (an existing directory), from `GetDiskFreeSpaceExW`.
+#[cfg(windows)]
+pub fn disk_space(path: &Path) -> std::io::Result<Disk> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    if wide[..wide.len() - 1].contains(&0) {
+        return Err(std::io::Error::other("path contains a NUL"));
+    }
+    let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path, and the three out-pointers are valid u64s.
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Disk { total, used: total.saturating_sub(total_free), free })
 }
 
 /// Disk and database sizes for Settings › Storage.
@@ -919,6 +1052,21 @@ impl StorageInfo {
     }
 }
 
+/// The folder whose volume Settings › Storage shows for an in-memory database: the home folder
+/// (else `/`) on Unix, `%LOCALAPPDATA%` (else `%SystemDrive%\`) on Windows.
+fn memory_volume() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(p) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) {
+            return p;
+        }
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        PathBuf::from(format!("{drive}\\"))
+    }
+    #[cfg(not(windows))]
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+}
+
 pub fn is_memory(loc: &str) -> bool {
     loc.starts_with("file:") && loc.contains("mode=memory")
 }
@@ -937,7 +1085,7 @@ pub fn storage_info(loc: &str) -> Result<StorageInfo> {
     };
     let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
     let volume = if is_memory(loc) {
-        std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+        memory_volume()
     } else {
         let path = PathBuf::from(loc);
         let side = |ext: &str| PathBuf::from(format!("{loc}-{ext}"));
