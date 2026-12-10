@@ -4,3 +4,5 @@ tests/fixtures/** -text
 # Run by bash (Git Bash on Windows too), which does not accept CR line endings.
 *.sh text eol=lf
 packaging/arch/PKGBUILD text eol=lf
+# cmd scripts: CRLF, which cmd expects.
+*.cmd text eol=crlf
