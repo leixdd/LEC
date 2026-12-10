@@ -8,8 +8,14 @@ Set-Location $PSScriptRoot
 $Exe = "local-email-client"
 $Version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 
+# cargo writes its progress to stderr. With "Stop", Windows PowerShell 5.1 turns that into a
+# terminating NativeCommandError once output is redirected (build.ps1 *> log): only cargo's exit
+# code decides.
+$ErrorActionPreference = "Continue"
 cargo build --release
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$Status = $LASTEXITCODE
+$ErrorActionPreference = "Stop"
+if ($Status -ne 0) { exit $Status }
 
 $Dist = "dist\windows"
 $Zip = "dist\$Exe-$Version-windows-x64.zip"
