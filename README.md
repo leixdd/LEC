@@ -15,6 +15,17 @@ Passwords are kept in the macOS login Keychain, keyed by account rather than by 
 
 ## Build and install (Arch Linux)
 
+To build it and install it for your user, so it opens from the app launcher (SUPER+SPACE on Omarchy) like any other app, run this once in the checkout (no root needed; on plain Arch, install the prerequisites below first):
+
+```sh
+./build.sh --install
+```
+
+This puts the app in `~/.local/bin/local-email-client`, its launcher entry in `~/.local/share/applications/local-email-client.desktop` and its icon in `~/.local/share/icons/hicolor/scalable/apps/` (under `$XDG_DATA_HOME` if set). The launcher entry points at the binary by its full path, so it starts even when `~/.local/bin` is not on your `PATH`. Run without `--install` from a terminal, `./build.sh` asks at the end whether to install; run from a script or another program it never asks and never installs. An already built `dist/linux` installs without rebuilding: `./dist/linux/install.sh`.
+
+- **Update:** `git pull`, then `./build.sh --install` again. It replaces the installed copy in place, also while the app is open; quit and reopen it to use the new version.
+- **Uninstall:** `./dist/linux/install.sh --uninstall` (or `packaging/linux/install.sh --uninstall` without a build). It removes only those three files. Your mail (`~/.local/share/local-email-client`), settings (`~/.config/local-email-client`) and saved passwords are kept.
+
 The app runs on Wayland and X11 and draws with Vulkan. Build prerequisites and the libraries it loads at run time:
 
 ```sh
@@ -28,17 +39,17 @@ For saved passwords and the Download folder picker you also need a Secret Servic
 To build and try it without installing:
 
 ```sh
-./build.sh                       # checks the packages above and lists any missing; installs nothing
+./build.sh < /dev/null           # checks the packages above and lists any missing; installs nothing
 ./dist/linux/local-email-client
 ```
 
-To install it so it shows up in the app launcher (`/usr/bin/local-email-client` and `/usr/share/applications/local-email-client.desktop`), build the package from the committed code:
+Alternatively, install it system-wide as a pacman package (`/usr/bin/local-email-client`, `/usr/share/applications/local-email-client.desktop` and the icon), built from the committed code; `sudo pacman -R local-email-client` removes it. If both are installed, the per-user copy takes precedence in the launcher:
 
 ```sh
 cd packaging/arch && makepkg -si
 ```
 
-On Linux the database is `~/.local/share/local-email-client/mail.db` (`$XDG_DATA_HOME`) and an `accounts.json` to import is read from `~/.config/local-email-client/` (`$XDG_CONFIG_HOME`). `LOCAL_EMAIL_CLIENT_DB` and `LOCAL_EMAIL_CLIENT_CONFIG` override both, as on macOS. Passwords are kept in the Secret Service's default collection (the login keyring), one item per account, with the attributes `xdg:schema dev.rune.Credential` and `service local-email-client:...`; `secret-tool search xdg:schema dev.rune.Credential` lists them. Without a running Secret Service provider, saving an account reports that the password could not be saved. The Download folder button opens the desktop portal's folder chooser; without a portal it shows "Folder dialog failed". On Linux the MCP client config points at the binary you run, for example `/usr/bin/local-email-client`.
+On Linux the database is `~/.local/share/local-email-client/mail.db` (`$XDG_DATA_HOME`) and an `accounts.json` to import is read from `~/.config/local-email-client/` (`$XDG_CONFIG_HOME`). `LOCAL_EMAIL_CLIENT_DB` and `LOCAL_EMAIL_CLIENT_CONFIG` override both, as on macOS. Passwords are kept in the Secret Service's default collection (the login keyring), one item per account, with the attributes `xdg:schema dev.rune.Credential` and `service local-email-client:...`; `secret-tool search xdg:schema dev.rune.Credential` lists them. Without a running Secret Service provider, saving an account reports that the password could not be saved. The Download folder button opens the desktop portal's folder chooser; without a portal it shows "Folder dialog failed". On Linux the MCP client config points at the binary you run, for example `~/.local/bin/local-email-client` (written out in full) or `/usr/bin/local-email-client`.
 
 ## Build and run (Windows 11 x64)
 
