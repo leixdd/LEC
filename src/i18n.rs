@@ -264,6 +264,7 @@ pub const JA: &[(&str, &str)] = &[
     ("Last sync {time}", "最終同期 {time}"),
     ("Downloaded {n} of {total}", "{total}件中{n}件をダウンロード済み"),
     ("Fetch now", "今すぐ受信"),
+    ("Fetch every 5 seconds", "5秒ごとに自動受信"),
     ("Account settings", "アカウント設定"),
     ("Account settings…", "アカウント設定…"),
     // Sidebar and rails

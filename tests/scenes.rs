@@ -300,7 +300,7 @@ fn japanese_main_window_controls_are_in_view() {
         let (tree, stderr) = render(scene, 1280, 800);
         assert!(!stderr.contains("0 pt tall"), "{scene}: a scroll viewport collapsed:\n{stderr}");
         let win = [0.0, 0.0, 1280.0, 800.0];
-        for key in ["btn-compose", "btn-fetch", "btn-settings", "search", "btn-sort", "chip-hide-bounces", "date-any", "date-last7", "btn-star", "btn-delete", "btn-next", "btn-copy-code"] {
+        for key in ["btn-compose", "btn-fetch", "auto-fetch", "btn-settings", "search", "btn-sort", "chip-hide-bounces", "date-any", "date-last7", "btn-star", "btn-delete", "btn-next", "btn-copy-code"] {
             let n = find(&tree, key).unwrap_or_else(|| panic!("{scene}: no {key}"));
             let r = rect(n);
             assert!(r[2] > 0.0 && r[3] > 0.0 && inside(r, win), "{scene}: {key} {r:?} is not in the window");
@@ -312,6 +312,28 @@ fn japanese_main_window_controls_are_in_view() {
     let (tree, _) = render("ja-redesign", 1280, 800);
     assert_eq!(name_states(&tree, "mailbox-all").0, "受信トレイ");
     assert_eq!(name_states(&tree, "btn-settings").0, "設定");
+}
+
+/// The sync card's auto-fetch switch sits under Fetch now, inside the card, and shows its state:
+/// on by default, off in the auto-fetch-off scenes.
+#[test]
+fn auto_fetch_switch_shows_on_and_off() {
+    for (scene, on, name) in [
+        ("redesign", true, "Fetch every 5 seconds"),
+        ("auto-fetch-off", false, "Fetch every 5 seconds"),
+        ("ja-auto-fetch-off", false, "5秒ごとに自動受信"),
+    ] {
+        let (tree, _) = render(scene, 1280, 800);
+        let card = rect(find(&tree, "sync-card").unwrap_or_else(|| panic!("{scene}: no sync-card")));
+        let (fetch, switch) = (rect(find(&tree, "btn-fetch").unwrap()), rect(find(&tree, "auto-fetch").unwrap()));
+        assert!(inside(switch, card) && switch[3] >= 32.0, "{scene}: auto-fetch {switch:?} is not a full row in the card {card:?}");
+        assert!(switch[1] >= fetch[1] + fetch[3] - 0.5 && switch[1] - (fetch[1] + fetch[3]) < 12.0, "{scene}: auto-fetch {switch:?} is not right under Fetch now {fetch:?}");
+        let (label, states) = name_states(&tree, "auto-fetch");
+        assert_eq!(label, name, "{scene}");
+        assert!(states.iter().any(|s| s == if on { "checked" } else { "unchecked" }), "{scene}: {states:?}");
+        let n = find(&tree, "auto-fetch").unwrap();
+        assert!(n["actions"].as_array().is_some_and(|a| a.iter().any(|x| x == "click")), "{scene}: auto-fetch cannot be pressed");
+    }
 }
 
 /// Japanese mail in ISO-2022-JP (raw headers and encoded-words), Shift_JIS and EUC-JP shows as

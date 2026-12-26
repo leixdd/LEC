@@ -232,16 +232,18 @@ fn sidebar(s: &State, p: &Pal) -> El {
 }
 
 fn sync_card(s: &State, a: &super::AccountView, p: &Pal) -> El {
-    // This session's fetch error, else the one saved by the last fetch.
-    let error = if a.fetching { None } else { a.error.as_ref().or(a.stats.last_error.as_ref()) };
+    // This session's fetch error, else the one saved by the last fetch. An automatic fetch
+    // isn't shown: the card keeps what it showed until that fetch ends.
+    let busy = a.busy();
+    let error = if busy { None } else { a.error.as_ref().or(a.stats.last_error.as_ref()) };
     let (dot, status) = match error {
         Some(e) => (p.error, e.clone()),
-        None if a.fetching => (p.accent, tr(&a.status).to_string()),
+        None if busy => (p.accent, tr(&a.status).to_string()),
         None => (hex("#5BD28C"), tr("Up to date").to_string()),
     };
     let last = a.stats.last_sync.map_or(tr("Never synced").into(), |t| trf!("Last sync {time}", time = fmt_list_time(t, unix_now(), s.utc_offset)));
     let total = a.stats.server_total.map_or("?".into(), |n| n.to_string());
-    let fetch = p.button("btn-fetch", tr(if a.fetching { "Checking server…" } else { "Fetch now" }), !a.fetching).w_full().disabled(a.fetching);
+    let fetch = p.button("btn-fetch", tr(if busy { "Checking server…" } else { "Fetch now" }), !busy).w_full().disabled(busy);
     col().key("sync-card").w_full().padding(12.0).gap(6.0).fill(p.list).border(1.0, p.line)
         .child(row().w_full().gap(8.0)
             .child(el().size(8.0, 8.0).radius(4.0).fill(dot).a11y_hidden())
@@ -249,7 +251,8 @@ fn sync_card(s: &State, a: &super::AccountView, p: &Pal) -> El {
         .child(p.m(last, SMALL))
         .child(p.m(trf!("Downloaded {n} of {total}", n = a.stats.downloaded, total = total), SMALL).key("sync-downloaded"))
         .child(p.m(format!("{} · {}:{}", a.cfg.protocol.name(), a.cfg.host, a.cfg.port), SMALL).truncate())
-        .child(if a.fetching { fetch } else { fetch.on_press(|s: &mut State| s.fetch_selected()) })
+        .child(if busy { fetch } else { fetch.on_press(|s: &mut State| s.fetch_selected()) })
+        .child(switch(p, "auto-fetch", tr("Fetch every 5 seconds"), s.prefs.auto_fetch, SMALL).on_press(|s: &mut State| s.toggle_auto_fetch()))
         .child(el().key("link-account-settings").role("link").label(tr("Account settings")).h(32.0).center()
             .on_press(|s: &mut State| s.show_settings = true)
             .child(text(tr("Account settings…")).font(SMALL).color(p.accent)))
@@ -930,17 +933,21 @@ fn checkbox(p: &Pal, key: &str, label: &str, on: bool) -> El {
         .child(text(label.to_string()).font(BODY).color(p.text).grow(1.0).min_w(0.0).truncate())
 }
 
+/// A switch row: the label, then an on/off track whose knob sits right when on.
+fn switch(p: &Pal, key: &str, label: &str, on: bool, font: TextStyle) -> El {
+    row().key(key).role("switch").label(label).checked(on).focusable(true).w_full().gap(10.0).padding(8.0).radius(6.0)
+        .hover(p.hover)
+        .child(text(label.to_string()).font(font).color(p.text).grow(1.0).min_w(0.0))
+        .child(row().w(36.0).h(20.0).radius(10.0).padding(2.0).fill(if on { p.accent } else { p.line }).a11y_hidden()
+            .child(el().w(if on { 16.0 } else { 0.0 }))
+            .child(el().size(16.0, 16.0).radius(8.0).fill(p.bg)))
+}
+
 /// Settings › MCP: the read-only MCP server's switch, the accounts it may read, and the
 /// config an MCP client needs to start it.
 fn mcp_page(s: &State, p: &Pal) -> El {
     let on = s.mcp_enabled;
-    let switch = row().key("mcp-enabled").role("switch").label(tr("Enable MCP server")).checked(on).focusable(true).w_full().gap(10.0).padding(8.0).radius(6.0)
-        .hover(p.hover)
-        .on_press(|s: &mut State| s.toggle_mcp())
-        .child(text(tr("Enable MCP server")).font(STRONG).color(p.text).grow(1.0))
-        .child(row().w(36.0).h(20.0).radius(10.0).padding(2.0).fill(if on { p.accent } else { p.line }).a11y_hidden()
-            .child(el().w(if on { 16.0 } else { 0.0 }))
-            .child(el().size(16.0, 16.0).radius(8.0).fill(p.bg)));
+    let switch = switch(p, "mcp-enabled", tr("Enable MCP server"), on, STRONG).on_press(|s: &mut State| s.toggle_mcp());
     let mut page = col().key("settings-mcp").w_full().padding(20.0).gap(14.0).child(p.t("MCP", HEAD))
         .child(p.m(tr("Lets LLM agents (Claude Desktop, Claude Code and other MCP clients) read the mail of the accounts ticked below. Read-only: agents cannot send, delete, move, flag or mark mail read."), SMALL).wrap())
         .child(switch)
