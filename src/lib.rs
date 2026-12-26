@@ -1391,6 +1391,9 @@ mod tests {
         kill: bool,
         /// New connections fail.
         refuse: bool,
+        /// Dies with no reply once `commands.len()` reaches this count: simulates the server
+        /// vanishing partway through a response, mid-fetch rather than only at an idle NOOP.
+        kill_after: Option<usize>,
     }
 
     /// One connection to a [`FakeImap`].
@@ -1409,6 +1412,11 @@ mod tests {
             // The command name: `SELECT`, or `UID SEARCH` / `UID FETCH`.
             let words = if rest.starts_with("UID ") { 2 } else { 1 };
             srv.commands.push(rest.split(' ').take(words).collect::<Vec<_>>().join(" "));
+            if srv.kill_after == Some(srv.commands.len()) {
+                // The server vanishes right as this command would be answered: no reply at all.
+                self.dead = true;
+                return;
+            }
             let mut out = srv.noise.clone();
             let ok = |out: &mut String| out.push_str(&format!("{tag} OK done\r\n"));
             if let Some(args) = rest.strip_prefix("LOGIN ") {
@@ -1623,8 +1631,54 @@ mod tests {
         let (res, _, _) = fake_fetch(&srv, &acct, "pw", &mut None);
         assert!(res.is_err_and(|e| e.contains("Login failed")));
         let mut kept = None;
-        let (res, _, _) = fake_fetch(&srv, &acct, "wrong", &mut kept);
+        let (res, _, asked) = fake_fetch(&srv, &acct, "wrong", &mut kept);
         assert!(res.is_err() && kept.is_none());
+        assert_eq!(asked, 1, "a wrong password on a fresh connection is not retried within the same fetch");
+        assert_eq!(srv.lock().unwrap().logins, 4, "one LOGIN attempt, not more");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_reconnect_partway_through_downloading_saves_each_message_once() {
+        let dir = fake_dir("partway");
+        let srv = Arc::new(std::sync::Mutex::new(FakeImap { password: "pw".into(), sent: vec![], ..FakeImap::default() }));
+        let acct = fake_account(&dir);
+        let open = |srv: Arc<std::sync::Mutex<FakeImap>>| {
+            move || -> Result<Box<dyn Conn>, String> {
+                let mut s = srv.lock().unwrap();
+                s.connects += 1;
+                Ok(Box::new(FakeConn { server: srv.clone(), out: "* OK ready\r\n".bytes().collect(), line: Vec::new(), selected: "", dead: false }))
+            }
+        };
+        let mut saved = Vec::new();
+        // The skip check matches production: whether the message already landed on disk, read
+        // live rather than from a snapshot taken before the fetch started.
+        let skip = |uid: &str| is_downloaded(&acct.folder, uid);
+        let mut session = None;
+        // First fetch: no mail yet, but it signs in and keeps the session.
+        let res = imap_fetch(&acct, &mut || Ok("pw".to_string()), &mut session, &mut open(srv.clone()), &skip, &mut |ev| {
+            if let Event::Saved { uid, .. } = ev {
+                saved.push(uid);
+            }
+        });
+        assert!(res.is_ok() && session.is_some());
+        // New mail arrives, and the connection dies right after the first message is saved:
+        // the second UID FETCH (for uid 2) gets no reply at all.
+        {
+            let mut s = srv.lock().unwrap();
+            s.inbox = vec![1, 2, 3];
+            let at = s.commands.len() + 5; // NOOP, SELECT, UID SEARCH, UID FETCH(1), UID FETCH(2)
+            s.kill_after = Some(at);
+        }
+        let res = imap_fetch(&acct, &mut || Ok("pw".to_string()), &mut session, &mut open(srv.clone()), &skip, &mut |ev| {
+            if let Event::Saved { uid, .. } = ev {
+                saved.push(uid);
+            }
+        });
+        assert!(res.is_ok(), "the retry after the reconnect still succeeds: {res:?}");
+        assert!(session.is_some(), "the new session is kept");
+        assert_eq!(saved, vec!["1".to_string(), "2".into(), "3".into()], "each message saved exactly once, in order, despite the reconnect");
+        assert_eq!(srv.lock().unwrap().connects, 2, "one reconnect, not more");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
