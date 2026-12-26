@@ -1352,9 +1352,10 @@ impl State {
             let mut total = None;
             // New rows are shown in batches, not one refresh per message.
             let mut pending = 0usize;
-            // The Keychain is read only when a new connection signs in.
+            // The Keychain is read only when a new connection signs in, and never once the
+            // account is being removed.
             let mut password = password;
-            let mut pw = || password.take().map_or_else(|| load_password(&acct), Ok);
+            let mut pw = || signin_password(&cancel, &mut password, || load_password(&acct));
             // Already downloaded: a row (even a deleted one) or a file. Once cancelled (the
             // account is being removed), every message counts as downloaded, so the fetch ends
             // without downloading more.
@@ -2221,6 +2222,15 @@ impl State {
             }
         });
     }
+}
+
+/// The password a fetch signs in with: the one just typed (once), else the Keychain's. A fetch
+/// stopped for a removal signs in no more: it gets an error and reads nothing.
+fn signin_password(cancel: &AtomicBool, typed: &mut Option<String>, keychain: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("stopped: the account is being removed".into());
+    }
+    typed.take().map_or_else(keychain, Ok)
 }
 
 /// Signs a kept IMAP connection out on a background thread, so the UI never waits for the
@@ -3509,6 +3519,29 @@ mod tests {
         s.open_remove();
         s.confirm_remove();
         assert!(s.accounts.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_fetch_stopped_for_a_removal_reads_no_password() {
+        let cancel = AtomicBool::new(false);
+        let mut typed = Some("typed".to_string());
+        assert_eq!(signin_password(&cancel, &mut typed, || panic!("not the Keychain")), Ok("typed".into()));
+        assert_eq!(signin_password(&cancel, &mut typed, || Ok("keychain".into())), Ok("keychain".into()));
+        cancel.store(true, Ordering::Relaxed);
+        assert!(signin_password(&cancel, &mut None, || panic!("no Keychain read once stopped")).is_err());
+        // Its error is dropped: fetching ends and the removal goes ahead.
+        let (mut s, dir) = auto_state("stopped-signin", &["two"]);
+        let first = s.accounts[0].cfg.id;
+        s.accounts[0].fetching = true;
+        s.accounts[0].quiet = true;
+        s.show_settings = true;
+        s.open_remove();
+        s.confirm_remove();
+        s.scene = true; // never the Keychain
+        s.fetch_done(first, Err("stopped: the account is being removed".into()), false);
+        assert!(s.remove.is_none() && s.accounts.iter().all(|a| a.cfg.id != first && !a.fetching));
+        assert!(s.notice.is_none() && s.accounts.iter().all(|a| a.error.is_none()));
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -599,8 +599,21 @@ impl ImapSession {
     }
 
     fn cmd_max(&mut self, cmd: &str, max_line: usize) -> Result<ImapResp, String> {
+        self.cmd_status(cmd, max_line)?
+    }
+
+    /// [`Self::cmd`] that tells a refusal (inner error: a tagged NO or BAD, the session still
+    /// good) from a failure (outer error: a dead or closing connection, a timeout, a response
+    /// cut short), after which the session must not be used again.
+    fn cmd_status(&mut self, cmd: &str, max_line: usize) -> Result<Result<ImapResp, String>, String> {
         let resp = imap_cmd_max(&mut self.s, &mut self.tag, cmd, max_line)?;
-        if resp.lines.iter().any(|l| l.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("* BYE"))) {
+        let lines = match &resp {
+            Ok(r) => &r.lines,
+            // The untagged lines of a refused command aren't kept; a BYE still ends the
+            // connection, which the next command finds.
+            Err(_) => return Ok(resp),
+        };
+        if lines.iter().any(|l| l.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("* BYE"))) {
             return Err(i18n::tr("Connection closed by server").into());
         }
         Ok(resp)
@@ -737,16 +750,23 @@ pub fn literal_len(line: &str) -> Result<Option<usize>, String> {
 pub const MAX_SEARCH_LINE: usize = MAX_RESPONSE;
 
 /// Sends `cmd` tagged with the next tag and reads its response, lines of up to `max_line` bytes.
-fn imap_cmd_max<S: Read + Write>(s: &mut BufReader<S>, tag: &mut u32, cmd: &str, max_line: usize) -> Result<ImapResp, String> {
+/// The outer error is a failed connection or response; the inner one a whole response whose
+/// tagged status is not OK (NO or BAD), after which the connection is still in step.
+fn imap_cmd_max<S: Read + Write>(s: &mut BufReader<S>, tag: &mut u32, cmd: &str, max_line: usize) -> Result<Result<ImapResp, String>, String> {
     *tag += 1;
     let t = format!("a{tag}");
     send(s, &format!("{t} {cmd}"))?;
-    imap_read(s, &t, cmd, max_line, MAX_RESPONSE)
+    imap_read_status(s, &t, cmd, max_line, MAX_RESPONSE)
 }
 
 /// Reads the response to the command tagged `t`: at most `max` bytes of lines and literals
 /// together, each line at most `max_line`. A literal is read only once it fits the budget.
 fn imap_read(s: &mut impl BufRead, t: &str, cmd: &str, max_line: usize, max: usize) -> Result<ImapResp, String> {
+    imap_read_status(s, t, cmd, max_line, max)?
+}
+
+/// [`imap_read`], telling a NO or BAD status (inner error) from a failed read (outer error).
+fn imap_read_status(s: &mut impl BufRead, t: &str, cmd: &str, max_line: usize, max: usize) -> Result<Result<ImapResp, String>, String> {
     let mut resp = ImapResp { lines: Vec::new(), literals: Vec::new() };
     let mut total = 0usize;
     let next_line = |s: &mut dyn BufRead, total: &mut usize| -> Result<String, String> {
@@ -776,7 +796,7 @@ fn imap_read(s: &mut impl BufRead, t: &str, cmd: &str, max_line: usize, max: usi
         }
         if let Some(status) = line.strip_prefix(&format!("{t} ")) {
             let status = status.trim_end();
-            return if status.starts_with("OK") { Ok(resp) } else { Err(format!("{}: {status}", cmd.split(' ').next().unwrap_or(cmd))) };
+            return Ok(if status.starts_with("OK") { Ok(resp) } else { Err(format!("{}: {status}", cmd.split(' ').next().unwrap_or(cmd))) });
         }
         resp.lines.push(line);
     }
@@ -796,13 +816,15 @@ fn imap_check(sess: &mut ImapSession, acct: &Account, skip: &dyn Fn(&str) -> boo
     on(Event::Total(uids.len()));
     imap_download(sess, acct, &uids, "", skip, on)?;
     // Then the Sent mailbox, read-only, its uids prefixed `sent-` (IMAP uids are per mailbox).
-    // A server without one (or that refuses LIST or EXAMINE) is skipped. LIST runs once per
-    // session.
+    // A server without one, or that refuses LIST or EXAMINE (a tagged NO or BAD), is skipped;
+    // any other failure fails the check, so the session is dropped. LIST runs once per session,
+    // its answer kept only once it came.
     if sess.sent.is_none() {
-        sess.sent = Some(sess.cmd("LIST \"\" \"*\"").ok().and_then(|list| find_sent_mailbox(&list.lines)));
+        let list = sess.cmd_status("LIST \"\" \"*\"", MAX_LINE)?;
+        sess.sent = Some(list.ok().and_then(|list| find_sent_mailbox(&list.lines)));
     }
     if let Some(Some(sent)) = sess.sent.clone()
-        && sess.cmd(&format!("EXAMINE {}", imap_quote(&sent))).is_ok()
+        && sess.cmd_status(&format!("EXAMINE {}", imap_quote(&sent)), MAX_LINE)?.is_ok()
     {
         let uids = imap_uids(sess)?;
         imap_download(sess, acct, &uids, "sent-", skip, on)?;
@@ -1394,6 +1416,19 @@ mod tests {
         /// Dies with no reply once `commands.len()` reaches this count: simulates the server
         /// vanishing partway through a response, mid-fetch rather than only at an idle NOOP.
         kill_after: Option<usize>,
+        /// The next command with this name fails this way (once).
+        fail_at: Option<(&'static str, Fail)>,
+    }
+
+    /// How [`FakeImap::fail_at`] fails a command.
+    #[derive(Clone, Copy)]
+    enum Fail {
+        /// The connection closes with no reply.
+        Die,
+        /// No reply comes: the read times out.
+        Stall,
+        /// A tagged `NO`.
+        Refuse,
     }
 
     /// One connection to a [`FakeImap`].
@@ -1403,6 +1438,8 @@ mod tests {
         line: Vec<u8>,
         selected: &'static str,
         dead: bool,
+        /// Reads time out.
+        stalled: bool,
     }
 
     impl FakeConn {
@@ -1418,6 +1455,16 @@ mod tests {
                 return;
             }
             let mut out = srv.noise.clone();
+            let name = srv.commands.last().cloned().unwrap_or_default();
+            if let Some((_, fail)) = srv.fail_at.filter(|(at, _)| *at == name) {
+                srv.fail_at = None;
+                match fail {
+                    Fail::Die => self.dead = true,
+                    Fail::Stall => self.stalled = true,
+                    Fail::Refuse => self.out.extend(format!("{tag} NO not here\r\n").bytes()),
+                }
+                return;
+            }
             let ok = |out: &mut String| out.push_str(&format!("{tag} OK done\r\n"));
             if let Some(args) = rest.strip_prefix("LOGIN ") {
                 srv.logins += 1;
@@ -1457,6 +1504,9 @@ mod tests {
             }
             if self.dead {
                 return Ok(0);
+            }
+            if self.stalled && self.out.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
             }
             let n = buf.len().min(self.out.len());
             for (b, v) in buf.iter_mut().zip(self.out.drain(..n)) {
@@ -1511,7 +1561,6 @@ mod tests {
     fn fake_fetch(srv: &Arc<std::sync::Mutex<FakeImap>>, acct: &Account, password: &str, session: &mut Option<ImapSession>) -> (Result<(), String>, Vec<String>, usize) {
         let mut asked = 0;
         let mut saved = Vec::new();
-        let have: std::collections::HashSet<String> = std::fs::read_dir(&acct.folder).map(|d| d.filter_map(|e| uid_from_file_name(&e.ok()?.file_name().to_string_lossy())).collect()).unwrap_or_default();
         let res = imap_fetch(
             acct,
             &mut || {
@@ -1526,9 +1575,11 @@ mod tests {
                 }
                 s.connects += 1;
                 s.kill = false;
-                Ok(Box::new(FakeConn { server: srv.clone(), out: "* OK ready\r\n".bytes().collect(), line: Vec::new(), selected: "", dead: false }))
+                Ok(Box::new(FakeConn { server: srv.clone(), out: "* OK ready\r\n".bytes().collect(), line: Vec::new(), selected: "", dead: false, stalled: false }))
             },
-            &|uid| have.contains(uid),
+            // As in the app: whether the message is on disk, read live (a retry skips what the
+            // failed attempt saved).
+            &|uid| is_downloaded(&acct.folder, uid),
             &mut |ev| {
                 if let Event::Saved { uid, .. } = ev {
                     saved.push(uid);
@@ -1647,7 +1698,7 @@ mod tests {
             move || -> Result<Box<dyn Conn>, String> {
                 let mut s = srv.lock().unwrap();
                 s.connects += 1;
-                Ok(Box::new(FakeConn { server: srv.clone(), out: "* OK ready\r\n".bytes().collect(), line: Vec::new(), selected: "", dead: false }))
+                Ok(Box::new(FakeConn { server: srv.clone(), out: "* OK ready\r\n".bytes().collect(), line: Vec::new(), selected: "", dead: false, stalled: false }))
             }
         };
         let mut saved = Vec::new();
@@ -1679,6 +1730,65 @@ mod tests {
         assert!(session.is_some(), "the new session is kept");
         assert_eq!(saved, vec!["1".to_string(), "2".into(), "3".into()], "each message saved exactly once, in order, despite the reconnect");
         assert_eq!(srv.lock().unwrap().connects, 2, "one reconnect, not more");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_kept_session_failing_at_list_or_examine_is_dropped_and_reconnects_once() {
+        for (at, fail) in [("LIST", Fail::Die), ("LIST", Fail::Stall), ("EXAMINE", Fail::Die), ("EXAMINE", Fail::Stall)] {
+            let dir = fake_dir("sent-fail");
+            let (srv, acct) = (fake_server("pw", &[1]), fake_account(&dir));
+            // A session whose Sent mailbox was never looked up, as after a reconnect.
+            let mut session = None;
+            assert!(fake_fetch(&srv, &acct, "pw", &mut session).0.is_ok());
+            session.as_mut().unwrap().sent = None;
+            {
+                let mut s = srv.lock().unwrap();
+                s.inbox.push(2);
+                s.sent.push(8);
+                s.commands.clear();
+                s.fail_at = Some((at, fail));
+            }
+            let (res, saved, asked) = fake_fetch(&srv, &acct, "pw", &mut session);
+            assert!(res.is_ok(), "{at}: the reconnect succeeds: {res:?}");
+            assert_eq!(asked, 1, "{at}: one new sign-in");
+            let s = srv.lock().unwrap();
+            assert_eq!((s.connects, s.logins), (2, 2), "{at}: exactly one reconnect");
+            assert_eq!(s.commands.iter().filter(|c| *c == "LIST").count(), 2, "{at}: LIST runs again on the new session: {:?}", s.commands);
+            assert_eq!(saved, ["2", "sent-8"], "{at}: Sent is synced on the new session");
+            assert!(session.as_ref().is_some_and(|s| s.sent == Some(Some("Sent".into()))), "{at}: the new session found Sent");
+            drop(s);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn a_refused_list_or_examine_only_skips_sent() {
+        for at in ["LIST", "EXAMINE"] {
+            let dir = fake_dir("sent-no");
+            let (srv, acct) = (fake_server("pw", &[1]), fake_account(&dir));
+            srv.lock().unwrap().fail_at = Some((at, Fail::Refuse));
+            let mut session = None;
+            let (res, saved, _) = fake_fetch(&srv, &acct, "pw", &mut session);
+            assert_eq!((res, saved), (Ok(()), vec!["1".to_string()]), "{at}: the inbox is fetched, Sent skipped");
+            assert!(session.is_some(), "{at}: the session is still good");
+            assert_eq!(srv.lock().unwrap().connects, 1);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn a_dead_kept_session_with_no_password_given_does_not_sign_in_again() {
+        // The account is being removed: the UI gives no password, so nothing signs in.
+        let dir = fake_dir("stopping");
+        let (srv, acct) = (fake_server("pw", &[1]), fake_account(&dir));
+        let mut session = None;
+        assert!(fake_fetch(&srv, &acct, "pw", &mut session).0.is_ok());
+        srv.lock().unwrap().kill = true;
+        let res = imap_fetch(&acct, &mut || Err("stopped".into()), &mut session, &mut || panic!("no new connection"), &|_| true, &mut |_| {});
+        assert_eq!(res, Err("stopped".into()));
+        assert!(session.is_none());
+        assert_eq!(srv.lock().unwrap().logins, 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
