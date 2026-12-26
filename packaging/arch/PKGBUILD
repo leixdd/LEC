@@ -1,5 +1,5 @@
 # Builds the app from this checkout's committed HEAD (git+file) and installs it with its
-# .desktop entry, so it shows up in the app launcher: `makepkg -si` in this folder. It lives
+# .desktop entry and icon, so it shows up in the app launcher: `makepkg -si` in this folder. It lives
 # here, not at the repo root, because makepkg works in ./src and ./pkg next to the PKGBUILD.
 pkgname=local-email-client
 pkgver=0.1.0 # keep in step with Cargo.toml
@@ -38,5 +38,6 @@ package() {
   cd "$pkgname"
   install -Dm755 "target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
   install -Dm644 "$pkgname.desktop" "$pkgdir/usr/share/applications/$pkgname.desktop"
+  install -Dm644 "packaging/linux/$pkgname.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$pkgname.svg"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

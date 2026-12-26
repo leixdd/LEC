@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Local Email Client app icon: an envelope on a rounded tile, with a download arrow. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b82f6"/>
+      <stop offset="1" stop-color="#1d4ed8"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="url(#tile)"/>
+  <rect x="22" y="38" width="84" height="58" rx="7" fill="#ffffff"/>
+  <path d="M24 42 L64 72 L104 42" fill="none" stroke="#1d4ed8" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M24 92 L52 66 M104 92 L76 66" fill="none" stroke="#93c5fd" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="98" cy="36" r="17" fill="#22c55e" stroke="#ffffff" stroke-width="4"/>
+  <path d="M98 27 V44 M90 37 L98 45 L106 37" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

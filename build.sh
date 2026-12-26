@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds a release binary and packages it as "dist/Local Email Client.app" (ad-hoc signed).
-# On Linux (Arch): checks the pacman packages, builds, and stages the binary and its .desktop
-# entry in dist/linux. On Windows (Git Bash): builds and zips the exe and README as
+# On Linux (Arch): checks the pacman packages, builds, and stages the binary, its .desktop
+# entry, icon and install.sh in dist/linux; `./build.sh --install` then installs it for this
+# user (an interactive run asks). On Windows (Git Bash): builds and zips the exe and README as
 # dist/local-email-client-<version>-windows-x64.zip (build.ps1 does the same from PowerShell).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -38,6 +39,16 @@ case "$(uname -s)" in
 esac
 
 if [ "$(uname -s)" = "Linux" ]; then
+  # --install: install for this user (dist/linux/install.sh) right after building. Without it,
+  # an interactive run asks once at the end; a non-interactive run never asks or installs.
+  INSTALL=0
+  for ARG in "$@"; do
+    case "$ARG" in
+      --install) INSTALL=1 ;;
+      *) echo "Usage: ./build.sh [--install]" >&2; exit 2 ;;
+    esac
+  done
+
   # Build tools and the libraries the app loads at run time. Lists what is missing, installs nothing.
   NEEDED="cargo gcc pkgconf wayland libxkbcommon fontconfig vulkan-icd-loader vulkan-driver"
   if command -v pacman >/dev/null; then
@@ -63,7 +74,21 @@ if [ "$(uname -s)" = "Linux" ]; then
   mkdir -p "$DIST"
   cp "target/release/$EXE" "$DIST/$EXE"
   cp "$EXE.desktop" "$DIST/$EXE.desktop"
-  echo "Built $DIST/$EXE and $DIST/$EXE.desktop ($VERSION)"
+  cp "packaging/linux/$EXE.svg" "$DIST/$EXE.svg"
+  cp packaging/linux/install.sh "$DIST/install.sh"
+  chmod 755 "$DIST/install.sh"
+  echo "Built $DIST/$EXE, its .desktop entry, icon and install.sh ($VERSION)"
+
+  if [ "$INSTALL" = 0 ] && [ -t 0 ] && [ -t 1 ]; then
+    ANSWER=""
+    read -r -p "Install it for your user so it opens from the app launcher? [y/N] " ANSWER || true
+    case "$ANSWER" in [yY] | [yY][eE][sS]) INSTALL=1 ;; esac
+  fi
+  if [ "$INSTALL" = 1 ]; then
+    "$DIST/install.sh"
+  else
+    echo "To install it so it opens from the app launcher (no root needed): ./$DIST/install.sh"
+  fi
   exit 0
 fi
 
