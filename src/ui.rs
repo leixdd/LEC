@@ -6,6 +6,8 @@ mod view;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rune::{App, AppHandle, AppSpec, Key, KeyEvent, PopupMenu, TextEdit, Tx};
@@ -15,7 +17,7 @@ use crate::db::{self, DateRange, Detail, Location, Query, Row, Sort, Stats, View
 use crate::html::{self, ImageSrc};
 use crate::remote;
 use crate::i18n::{self, Lang, LangPref, pl, tr};
-use crate::{Account, Event, GMAIL_SMTP, Protocol, Security, config_path, fetch, is_downloaded, load_password, save_password, smtp_defaults};
+use crate::{Account, Event, GMAIL_SMTP, Protocol, Security, config_path, fetch_session, is_downloaded, load_password, save_password, smtp_defaults};
 
 pub struct AccountView {
     pub cfg: Account,
@@ -27,12 +29,57 @@ pub struct AccountView {
     /// The account's sign-in changed during a fetch: fetch again when it ends, with this
     /// password (`None` reads the Keychain).
     refetch: Option<Option<String>>,
+    /// The running fetch is an automatic one: the sync card doesn't show it, and it keeps the
+    /// last error until it succeeds.
+    quiet: bool,
+    /// Automatic fetches that failed in a row; each one doubles the wait (see [`auto_delay`]).
+    failures: u32,
+    /// When (`poll` time) the next automatic fetch is due; stamped by `poll` once the account
+    /// is idle, cleared while it fetches.
+    auto_due: Option<f64>,
+    /// Set to stop the running fetch's worker: it downloads and stores nothing more.
+    cancel: Arc<AtomicBool>,
+    /// The IMAP connection kept signed in between fetches (only while auto fetch is on). A
+    /// fetch takes it to its worker and gives it back when it ends.
+    session: Option<crate::ImapSession>,
+    /// Bumped when the account's sign-in changes: a connection a fetch started before gives
+    /// back is closed, never kept.
+    signin_gen: u64,
 }
 
 impl AccountView {
     fn new(cfg: Account, stats: Stats) -> Self {
-        AccountView { cfg, stats, fetching: false, status: "Up to date".into(), error: None, refetch: None }
+        AccountView {
+            cfg,
+            stats,
+            fetching: false,
+            status: "Up to date".into(),
+            error: None,
+            refetch: None,
+            quiet: false,
+            failures: 0,
+            auto_due: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            session: None,
+            signin_gen: 0,
+        }
     }
+
+    /// A fetch the user can see is running (not an automatic one).
+    pub fn busy(&self) -> bool {
+        self.fetching && !self.quiet
+    }
+}
+
+/// Seconds between automatic fetches of an account.
+const AUTO_FETCH_SECS: f64 = 5.0;
+/// The longest wait between automatic fetches after failures.
+const AUTO_FETCH_MAX_SECS: f64 = 300.0;
+
+/// The wait before an account's next automatic fetch: 5 s, then 10, 20, 40… up to 5 minutes
+/// after `failures` failed fetches in a row.
+fn auto_delay(failures: u32) -> f64 {
+    if failures == 0 { AUTO_FETCH_SECS } else { (AUTO_FETCH_SECS * 2f64.powi(failures.min(16) as i32)).min(AUTO_FETCH_MAX_SECS) }
 }
 
 /// A provider tile in the add-account popup.
@@ -232,6 +279,8 @@ pub struct Prefs {
     pub group_bounces: bool,
     pub accent: String,
     pub language: LangPref,
+    /// Fetch every account automatically (see [`AUTO_FETCH_SECS`]).
+    pub auto_fetch: bool,
 }
 
 impl Default for Prefs {
@@ -247,6 +296,7 @@ impl Default for Prefs {
             group_bounces: true,
             accent: DEFAULT_ACCENT.into(),
             language: LangPref::System,
+            auto_fetch: true,
         }
     }
 }
@@ -299,6 +349,7 @@ impl Prefs {
         p.has_attachment = flag(get("filter_attachment")?, false);
         p.hide_bounces = flag(get("filter_hide_bounces")?, false);
         p.group_bounces = flag(get("group_bounces")?, true);
+        p.auto_fetch = flag(get("auto_fetch")?, true);
         if let Some(a) = get("accent")?.filter(|a| rune::color::hex(a).is_some()) {
             p.accent = a;
         }
@@ -319,6 +370,7 @@ impl Prefs {
             ("filter_attachment", b(self.has_attachment)),
             ("filter_hide_bounces", b(self.hide_bounces)),
             ("group_bounces", b(self.group_bounces)),
+            ("auto_fetch", b(self.auto_fetch)),
             ("accent", &self.accent),
             (i18n::LANGUAGE_KEY, self.language.id()),
         ] {
@@ -723,11 +775,11 @@ impl State {
         let Some(conn) = &self.db else { return };
         let res = db::accounts(conn).and_then(|list| list.into_iter().map(|a| db::stats(conn, a.id).map(|st| (a, st))).collect::<db::Result<Vec<_>>>());
         let Some(list) = self.report(res) else { return };
-        let old = std::mem::take(&mut self.accounts);
+        let mut old: HashMap<i64, AccountView> = std::mem::take(&mut self.accounts).into_iter().map(|a| (a.cfg.id, a)).collect();
         self.accounts = list
             .into_iter()
-            .map(|(cfg, stats)| match old.iter().find(|o| o.cfg.id == cfg.id) {
-                Some(o) => AccountView { cfg, stats, fetching: o.fetching, status: o.status.clone(), error: o.error.clone(), refetch: o.refetch.clone() },
+            .map(|(cfg, stats)| match old.remove(&cfg.id) {
+                Some(o) => AccountView { cfg, stats, ..o },
                 None => AccountView::new(cfg, stats),
             })
             .collect();
@@ -848,7 +900,7 @@ impl State {
     }
 
     fn clear_filters(&mut self) {
-        self.prefs = Prefs { sort: self.prefs.sort, group_bounces: self.prefs.group_bounces, accent: self.prefs.accent.clone(), language: self.prefs.language, ..Prefs::default() };
+        self.prefs = Prefs { sort: self.prefs.sort, group_bounces: self.prefs.group_bounces, accent: self.prefs.accent.clone(), language: self.prefs.language, auto_fetch: self.prefs.auto_fetch, ..Prefs::default() };
         self.save_prefs();
         self.set_search("");
     }
@@ -1212,32 +1264,74 @@ impl State {
 
     /// Imports any `.eml` without a row, then fetches account `i` on a background thread.
     /// `password` is used directly when given (a just-added account), else read from the keychain.
+    /// During an automatic fetch, that fetch is shown instead.
     fn start_fetch(&mut self, i: usize, password: Option<String>) {
+        self.spawn_fetch(i, password, false);
+    }
+
+    /// An automatic fetch of account `i`: the sync card doesn't show it, and it keeps the last
+    /// error until it succeeds.
+    fn auto_fetch(&mut self, i: usize) {
+        self.spawn_fetch(i, None, true);
+    }
+
+    fn spawn_fetch(&mut self, i: usize, password: Option<String>, quiet: bool) {
+        let a = &mut self.accounts[i];
+        if a.fetching {
+            // "Fetch now" during an automatic fetch: show that fetch, as if it had just started.
+            if !quiet && a.quiet {
+                a.quiet = false;
+                a.status = "Checking server…".into();
+                a.error = None;
+            }
+            return;
+        }
         // Headless runs and scenes never go to the network.
         if rune::is_headless() || self.scene {
             return;
         }
         let Some(h) = self.handle.clone() else { return };
         let a = &mut self.accounts[i];
-        if a.fetching {
-            return;
-        }
         a.fetching = true;
-        a.status = "Checking server…".into();
-        a.error = None;
+        a.quiet = quiet;
+        a.auto_due = None;
+        if !quiet {
+            a.status = "Checking server…".into();
+            a.error = None;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        a.cancel = cancel.clone();
+        // A new password (just typed) means new sign-in details: never an old connection.
+        let mut session = if password.is_some() { None } else { a.session.take() };
+        let generation = a.signin_gen;
         let acct = a.cfg.clone();
         let loc = self.loc.clone();
         let spawned = rune::task::spawn(format!("fetch-{}", acct.id), move || {
             let id = acct.id;
+            // Ends the fetch: the connection goes back to its slot, the result is applied
+            // quietly (nothing redraws when nothing changed), and `poll` then schedules the
+            // next automatic fetch.
+            let done = |res: Result<(), String>, arrived: bool, session: Option<crate::ImapSession>| {
+                h.update_if(move |s, tx| {
+                    tx.request_poll();
+                    if let Some(session) = session {
+                        s.give_back_session(id, generation, session);
+                    }
+                    s.fetch_done(id, res, arrived)
+                })
+            };
             let conn = match db::open(&loc) {
                 Ok(c) => c,
-                Err(e) => return h.update(move |s, _| s.fetch_done(id, Err(trf!("Could not open the mail database: {error}", error = e)))),
+                Err(e) => return done(Err(trf!("Could not open the mail database: {error}", error = e)), false, session),
             };
+            // Rows were added: the list is reloaded when the fetch ends.
+            let mut arrived = false;
             // A failed import of existing files is reported, but the fetch still runs.
             let mut store_error = None;
             match db::reconcile(&conn, &acct) {
                 Ok(0) => {}
                 Ok(_) => {
+                    arrived = true;
                     db::refresh_stats(&conn, id).ok();
                     h.update(move |s, _| s.fetched_some(id));
                 }
@@ -1248,27 +1342,36 @@ impl State {
             if cfg!(windows) {
                 match db::rename_legacy_files(&conn, id) {
                     Ok(0) => {}
-                    Ok(_) => h.update(move |s, _| s.fetched_some(id)),
+                    Ok(_) => {
+                        arrived = true;
+                        h.update(move |s, _| s.fetched_some(id));
+                    }
                     Err(e) => store_error = store_error.or(Some(trf!("Could not import existing .eml files: {error}", error = e))),
                 }
             }
             let mut total = None;
             // New rows are shown in batches, not one refresh per message.
             let mut pending = 0usize;
-            let res = password.map_or_else(|| load_password(&acct), Ok).and_then(|pw| {
-                // Already downloaded: a row (even a deleted one) or a file.
-                let skip = |uid: &str| db::has_uid(&conn, id, uid).unwrap_or(false) || is_downloaded(&acct.folder, uid);
-                fetch(&acct, &pw, &skip, &mut |ev| match ev {
+            // The Keychain is read only when a new connection signs in.
+            let mut password = password;
+            let mut pw = || password.take().map_or_else(|| load_password(&acct), Ok);
+            // Already downloaded: a row (even a deleted one) or a file. Once cancelled (the
+            // account is being removed), every message counts as downloaded, so the fetch ends
+            // without downloading more.
+            let skip = |uid: &str| cancel.load(Ordering::Relaxed) || db::has_uid(&conn, id, uid).unwrap_or(false) || is_downloaded(&acct.folder, uid);
+            let res = {
+                fetch_session(&acct, &mut pw, &mut session, &skip, &mut |ev| match ev {
                     Event::Total(n) => {
                         total = Some(n as i64);
-                        h.update(move |s, _| {
-                            if let Some(a) = s.accounts.iter_mut().find(|a| a.cfg.id == id) {
-                                a.status = "Syncing…".into();
-                            }
+                        h.update_if(move |s, _| {
+                            let Some(a) = s.accounts.iter_mut().find(|a| a.cfg.id == id).filter(|a| a.busy()) else { return false };
+                            a.status = "Syncing…".into();
+                            true
                         });
                     }
                     Event::Saved { uid, path, raw } => match db::insert_message(&conn, id, &uid, &path, &raw) {
                         Ok(_) => {
+                            arrived = true;
                             pending += 1;
                             if pending >= 25 {
                                 pending = 0;
@@ -1281,16 +1384,18 @@ impl State {
                         }
                     },
                 })
-            });
+            };
             let res = res.and_then(|()| store_error.map_or(Ok(()), Err));
             let saved = db::set_sync_result(&conn, id, total, res.is_ok().then_some(unix_now()), res.as_ref().err().map(String::as_str))
                 .and_then(|()| db::refresh_stats(&conn, id));
             let res = res.and_then(|()| saved.map_err(|e| trf!("Database error: {error}", error = e)));
-            h.update(move |s, _| s.fetch_done(id, res));
+            done(res, arrived, session);
         });
         if let Err(e) = spawned {
             let a = &mut self.accounts[i];
             a.fetching = false;
+            a.quiet = false;
+            // The task never ran: the connection it took went with it (closed when dropped).
             a.error = Some(trf!("Could not start fetch: {error}", error = e));
         }
     }
@@ -1303,23 +1408,111 @@ impl State {
         }
     }
 
-    fn fetch_done(&mut self, id: i64, res: Result<(), String>) {
-        self.fetched_some(id);
-        let Some(a) = self.accounts.iter_mut().find(|a| a.cfg.id == id) else { return };
+    /// A fetch of account `id` ended; `arrived` says whether it added rows. Returns whether
+    /// anything the view shows changed: an automatic fetch that found nothing new and kept its
+    /// outcome changes nothing, and reloads no rows.
+    fn fetch_done(&mut self, id: i64, res: Result<(), String>, arrived: bool) -> bool {
+        let Some(i) = self.accounts.iter().position(|a| a.cfg.id == id) else { return false };
+        let a = &mut self.accounts[i];
+        let shown = !a.quiet;
         a.fetching = false;
+        a.quiet = false;
+        // The account is being removed: that waited for this fetch to stop.
+        if a.cancel.load(Ordering::Relaxed) {
+            if let Some(r) = self.remove.as_ref().filter(|r| r.id == id && r.removing) {
+                let delete_files = r.delete_files;
+                self.run_remove(id, delete_files);
+            }
+            return true;
+        }
+        let before = (shown_stats(&a.stats), a.error.clone(), a.status.clone());
         match res {
-            Ok(()) => a.status = "Up to date".into(),
+            Ok(()) => {
+                a.status = "Up to date".into();
+                a.error = None;
+                a.failures = 0;
+            }
             Err(e) => {
                 a.status = "Error".into();
                 a.error = Some(e);
+                a.failures = a.failures.saturating_add(1);
             }
         }
+        if arrived {
+            self.fetched_some(id);
+        } else {
+            self.reload_stats();
+        }
+        let a = &mut self.accounts[i];
+        let changed = shown || arrived || before != (shown_stats(&a.stats), a.error.clone(), a.status.clone());
         // Settings saved during that fetch: fetch again with them.
-        if let Some(password) = a.refetch.take()
-            && let Some(i) = self.accounts.iter().position(|a| a.cfg.id == id)
-        {
-            self.accounts[i].error = None;
+        if let Some(password) = a.refetch.take() {
+            a.error = None;
             self.start_fetch(i, password);
+            return true;
+        }
+        changed
+    }
+
+    /// Stamps each idle account's next automatic fetch, and returns the accounts due at `now`
+    /// and when to wake next. Nothing is due with auto fetch off, in a scene or headless, or
+    /// for an account being removed; a running fetch is never doubled.
+    fn auto_fetch_due(&mut self, now: f64) -> (Vec<usize>, Option<f64>) {
+        let on = self.prefs.auto_fetch && !self.scene && !rune::is_headless();
+        let removing = self.remove.as_ref().filter(|r| r.removing).map(|r| r.id);
+        let (mut due, mut next) = (Vec::new(), None::<f64>);
+        for (i, a) in self.accounts.iter_mut().enumerate() {
+            if !on || a.fetching || removing == Some(a.cfg.id) {
+                a.auto_due = None;
+                continue;
+            }
+            let at = *a.auto_due.get_or_insert(now + auto_delay(a.failures));
+            // A due fetch that could not start is tried again after the usual wait.
+            let wake = if now >= at {
+                a.auto_due = None;
+                due.push(i);
+                now + AUTO_FETCH_SECS
+            } else {
+                at
+            };
+            next = Some(next.map_or(wake, |n| n.min(wake)));
+        }
+        (due, next)
+    }
+
+    /// The sync card's auto-fetch switch: saved at once; `poll` starts or stops the timers.
+    /// Off closes the kept connections (a running fetch's when it ends).
+    fn toggle_auto_fetch(&mut self) {
+        self.prefs.auto_fetch = !self.prefs.auto_fetch;
+        self.save_prefs();
+        if !self.prefs.auto_fetch {
+            self.accounts.iter_mut().filter_map(|a| a.session.take()).for_each(close_session);
+        }
+    }
+
+    /// A fetch of account `id` started at sign-in generation `generation` ended holding
+    /// `session`: kept for the next fetch while it is still good, else closed. It is closed when
+    /// the account is gone or being removed, its sign-in changed meanwhile, or auto fetch is off
+    /// (manual fetches then connect each time).
+    fn give_back_session(&mut self, id: i64, generation: u64, session: crate::ImapSession) {
+        match self.accounts.iter_mut().find(|a| a.cfg.id == id) {
+            Some(a) if a.signin_gen == generation && self.prefs.auto_fetch && !a.cancel.load(Ordering::Relaxed) => {
+                if let Some(old) = a.session.replace(session) {
+                    close_session(old);
+                }
+            }
+            _ => close_session(session),
+        }
+    }
+
+    /// Account `id`'s server, username or password changed: its kept connection is closed, and
+    /// one a running fetch gives back is too.
+    fn signin_changed(&mut self, id: i64) {
+        if let Some(a) = self.accounts.iter_mut().find(|a| a.cfg.id == id) {
+            a.signin_gen += 1;
+            if let Some(s) = a.session.take() {
+                close_session(s);
+            }
         }
     }
 
@@ -1574,7 +1767,8 @@ impl State {
     /// Why account `id` cannot be removed right now: something is running for it.
     fn remove_blocked(&self, id: i64) -> Option<&'static str> {
         let a = self.accounts.iter().find(|a| a.cfg.id == id)?;
-        if a.fetching || a.refetch.is_some() {
+        // An automatic fetch doesn't block: the removal stops it first.
+        if a.busy() || a.refetch.is_some() {
             Some(tr("Wait for the current fetch to finish."))
         } else if self.compose.sending {
             Some(tr("Wait for the message to finish sending."))
@@ -1623,7 +1817,27 @@ impl State {
             }
             return;
         }
-        let Some(acct) = self.accounts.iter().find(|a| a.cfg.id == id).map(|a| a.cfg.clone()) else { return };
+        let Some(a) = self.accounts.iter().find(|a| a.cfg.id == id) else { return };
+        if let Some(r) = &mut self.remove {
+            r.removing = true;
+            r.error = None;
+        }
+        // An automatic fetch is running: stop it, and remove once it has ended (`fetch_done`),
+        // so its worker never writes to a removed account, or to a new one given its id.
+        if a.fetching {
+            a.cancel.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.run_remove(id, delete_files);
+    }
+
+    /// The removal itself, once nothing runs for the account.
+    fn run_remove(&mut self, id: i64, delete_files: bool) {
+        let Some(a) = self.accounts.iter_mut().find(|a| a.cfg.id == id) else { return };
+        if let Some(s) = a.session.take() {
+            close_session(s);
+        }
+        let acct = a.cfg.clone();
         let offline = self.scene || rune::is_headless();
         let loc = self.loc.clone();
         let work = move || -> Result<(usize, Vec<String>), String> {
@@ -1641,10 +1855,6 @@ impl State {
             }
             Ok((deleted, problems))
         };
-        if let Some(r) = &mut self.remove {
-            r.removing = true;
-            r.error = None;
-        }
         let Some(h) = self.handle.clone().filter(|_| !rune::is_headless()) else {
             let res = work();
             return self.finish_remove(id, res);
@@ -1864,6 +2074,7 @@ impl State {
         }
         self.edit = None;
         if refetch {
+            self.signin_changed(id);
             self.request_fetch(id, password);
         }
     }
@@ -2012,10 +2223,33 @@ impl State {
     }
 }
 
+/// Signs a kept IMAP connection out on a background thread, so the UI never waits for the
+/// server.
+fn close_session(session: crate::ImapSession) {
+    let _ = std::thread::Builder::new().name("imap-logout".into()).spawn(move || session.logout(true));
+}
+
+/// The app is quitting: every kept connection sends LOGOUT (not waiting for replies, so the
+/// quit isn't held up) and closes.
+fn on_quit(s: &mut State, _: &mut Tx) {
+    for a in &mut s.accounts {
+        if let Some(session) = a.session.take() {
+            session.logout(false);
+        }
+    }
+}
+
+/// What the sync card shows of an account's stats: all but `updated_at`, the last sync to the
+/// minute.
+fn shown_stats(st: &Stats) -> Stats {
+    Stats { updated_at: None, last_sync: st.last_sync.map(|t| t.div_euclid(60)), ..st.clone() }
+}
+
 // ---------- Frame hooks ----------
 
-/// Debounces the search (150 ms), times out the Undo bar (5 s) and "Copied ✓" (2 s), and
-/// redraws the rows at local midnight so "HH:mm today" times don't go stale.
+/// Debounces the search (150 ms), times out the Undo bar (5 s) and "Copied ✓" (2 s), starts
+/// automatic fetches, and redraws the rows at local midnight so "HH:mm today" times don't go
+/// stale.
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     // A drawer left open when the window widened is closed, not shown again later.
@@ -2071,6 +2305,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
         (Some(_), Some(t)) => tx.wake_after(Duration::from_secs_f64(HTML_TIMEOUT - (now - t))),
+    }
+    // Automatic fetches: each account's next one is due a while after its last one ended.
+    let (due, next) = s.auto_fetch_due(now);
+    for i in due {
+        s.auto_fetch(i);
+    }
+    if let Some(at) = next {
+        tx.wake_after(Duration::from_secs_f64((at - now).max(0.0)));
     }
     for (slot, secs) in [(s.undo.as_mut().map(|u| &mut u.at), 5.0), (s.copied.as_mut(), 2.0), (s.sent_note.as_mut(), 3.0)] {
         let Some(at) = slot else { continue };
@@ -2572,6 +2814,15 @@ fn scene_ja_redesign(s: &mut State) {
     scene_redesign(s);
     ja(s);
 }
+/// The redesign mailbox with automatic fetching switched off.
+fn scene_auto_fetch_off(s: &mut State) {
+    scene_redesign(s);
+    s.prefs.auto_fetch = false;
+}
+fn scene_ja_auto_fetch_off(s: &mut State) {
+    scene_auto_fetch_off(s);
+    ja(s);
+}
 fn scene_ja_settings_language(s: &mut State) {
     scene_settings_language(s);
     ja(s);
@@ -2652,6 +2903,8 @@ const SCENES: &[Scene] = &[
     ("ja-add-dialog-error", scene_ja_add_dialog_error),
     ("ja-remove-account", scene_ja_remove_account),
     ("ja-compose", scene_ja_compose),
+    ("auto-fetch-off", scene_auto_fetch_off),
+    ("ja-auto-fetch-off", scene_ja_auto_fetch_off),
 ];
 
 /// Height of the app-drawn titlebar band, in points.
@@ -2672,7 +2925,7 @@ pub fn app() -> App<State> {
     };
     // The app draws a 32 pt titlebar band (see `Pal::band`): the traffic lights sit centred in
     // it on macOS instead of over the account card, and the band drags the window.
-    let app = App::new(spec).on_key_capture(on_key_capture).titlebar(rune::Titlebar::new(TITLEBAR));
+    let app = App::new(spec).on_key_capture(on_key_capture).on_quit(on_quit).titlebar(rune::Titlebar::new(TITLEBAR));
     i18n::install_rune_labels();
     let h = app.handle();
     app.on_ready(move |_| {
@@ -2847,6 +3100,7 @@ mod tests {
             group_bounces: false,
             accent: "#FF8800".into(),
             language: LangPref::Ja,
+            auto_fetch: false,
         };
         p.save(&conn).unwrap();
         assert_eq!(Prefs::load(&conn).unwrap(), p);
@@ -3011,6 +3265,253 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// An offline state with accounts named `names` that may fetch automatically (not a scene),
+    /// though nothing reaches the network: unit tests have no app handle.
+    fn auto_state(name: &str, names: &[&str]) -> (State, PathBuf) {
+        let (mut s, dir) = offline_state(name);
+        for n in names {
+            let a = demo_account(n, &format!("{n}@example.org"), Protocol::Pop3, "pop.example.org", dir.join(n));
+            db::insert_account(s.db.as_ref().unwrap(), &a).unwrap();
+        }
+        s.reload_accounts();
+        s.scene = false;
+        (s, dir)
+    }
+
+    /// Ends account `i`'s (pretend) fetch as `fetch_done` would see it.
+    fn end_fetch(s: &mut State, i: usize, res: Result<(), String>, arrived: bool) -> bool {
+        s.accounts[i].fetching = true;
+        s.accounts[i].quiet = true;
+        let id = s.accounts[i].cfg.id;
+        s.fetch_done(id, res, arrived)
+    }
+
+    #[test]
+    fn auto_fetch_is_on_by_default_and_its_switch_is_saved() {
+        let dir = std::env::temp_dir().join(format!("lec-auto-pref-{}-{}", std::process::id(), crate::random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mail.db").to_string_lossy().into_owned();
+        let mut s = State::new(file.clone(), None);
+        assert!(s.prefs.auto_fetch, "on when never set");
+        s.toggle_auto_fetch();
+        assert!(!s.prefs.auto_fetch);
+        assert!(!State::new(file.clone(), None).prefs.auto_fetch, "off survives a restart");
+        s.toggle_auto_fetch();
+        assert!(State::new(file.clone(), None).prefs.auto_fetch);
+        // Clearing the filters keeps it.
+        s.toggle_auto_fetch();
+        s.clear_filters();
+        assert!(!s.prefs.auto_fetch);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn every_account_is_due_five_seconds_after_its_last_fetch_ended() {
+        let (mut s, dir) = auto_state("auto-due", &["two"]);
+        // The first poll stamps both accounts; neither is due before 5 s.
+        assert_eq!(s.auto_fetch_due(100.0), (vec![], Some(105.0)));
+        assert_eq!(s.auto_fetch_due(104.9), (vec![], Some(105.0)));
+        assert_eq!(s.auto_fetch_due(105.0).0, vec![0, 1], "every account, not only the selected one");
+        // Both fetches run; account 0's server is slow, account 1's ends at 106.
+        s.accounts[0].fetching = true;
+        s.accounts[1].fetching = true;
+        assert_eq!(s.auto_fetch_due(106.0), (vec![], None), "a running fetch is never doubled");
+        end_fetch(&mut s, 1, Ok(()), false);
+        assert_eq!(s.auto_fetch_due(106.0), (vec![], Some(111.0)), "due 5 s after it ended");
+        assert_eq!(s.auto_fetch_due(200.0).0, vec![1], "the slow account delays only itself");
+        assert_eq!(s.auto_fetch_due(200.0).0, Vec::<usize>::new(), "a due fetch is handed out once");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn switching_auto_fetch_off_stops_new_fetches_and_on_starts_them_again() {
+        let (mut s, dir) = auto_state("auto-toggle", &[]);
+        assert_eq!(s.auto_fetch_due(0.0), (vec![], Some(5.0)));
+        s.toggle_auto_fetch();
+        assert_eq!(s.auto_fetch_due(10.0), (vec![], None), "off: nothing due, no wake");
+        assert_eq!(s.accounts[0].auto_due, None);
+        // A running fetch may finish while off.
+        end_fetch(&mut s, 0, Ok(()), false);
+        assert_eq!(s.auto_fetch_due(20.0), (vec![], None));
+        s.toggle_auto_fetch();
+        assert_eq!(s.auto_fetch_due(30.0), (vec![], Some(35.0)), "on again: due 5 s later, no restart");
+        assert_eq!(s.auto_fetch_due(35.0).0, vec![0]);
+        // Scenes (and headless runs) never fetch automatically.
+        s.scene = true;
+        assert_eq!(s.auto_fetch_due(100.0), (vec![], None));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn failed_auto_fetches_back_off_until_one_succeeds() {
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7, 40].map(auto_delay), [5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0, 300.0, 300.0]);
+        let (mut s, dir) = auto_state("auto-backoff", &[]);
+        let mut now = 0.0;
+        for wait in [10.0, 20.0, 40.0] {
+            end_fetch(&mut s, 0, Err("Login failed".into()), false);
+            assert_eq!(s.auto_fetch_due(now).1, Some(now + wait));
+            assert!(s.auto_fetch_due(now + wait - 0.1).0.is_empty());
+            now += wait;
+            assert_eq!(s.auto_fetch_due(now).0, vec![0]);
+        }
+        assert_eq!(s.accounts[0].error.as_deref(), Some("Login failed"));
+        // A success (a manual fetch or a fixed sign-in included) returns to 5 s and clears the error.
+        end_fetch(&mut s, 0, Ok(()), false);
+        assert_eq!((s.accounts[0].failures, s.accounts[0].error.as_deref()), (0, None));
+        assert_eq!(s.auto_fetch_due(now).1, Some(now + 5.0));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_quiet_fetch_with_nothing_new_changes_nothing_shown() {
+        let (mut s, dir) = auto_state("auto-quiet", &[]);
+        let id = s.accounts[0].cfg.id;
+        // A first quiet success sets the sync time; the same outcome again changes nothing.
+        end_fetch(&mut s, 0, Ok(()), false);
+        let version = s.version;
+        assert!(!end_fetch(&mut s, 0, Ok(()), false), "nothing to redraw");
+        assert_eq!(s.version, version, "the message list is not rebuilt");
+        assert_eq!(s.accounts[0].status, "Up to date");
+        // An error stays shown through quiet fetches that fail the same way, without redraws.
+        assert!(end_fetch(&mut s, 0, Err("Cannot connect".into()), false));
+        s.accounts[0].fetching = true;
+        s.accounts[0].quiet = true;
+        assert!(!s.accounts[0].busy(), "the sync card doesn't show an automatic fetch");
+        assert_eq!(s.accounts[0].error.as_deref(), Some("Cannot connect"), "the error is kept while it runs");
+        assert!(!s.fetch_done(id, Err("Cannot connect".into()), false));
+        // New mail: the list is reloaded, keeping the selection.
+        let conn = s.db.as_ref().unwrap();
+        let path = crate::save_eml(&dir, "n1", b"Subject: new\r\nMessage-ID: <n1@x>\r\n\r\nbody").unwrap();
+        db::insert_message(conn, id, "n1", &path, &std::fs::read(&path).unwrap()).unwrap();
+        assert!(end_fetch(&mut s, 0, Ok(()), true));
+        assert!(s.version > version);
+        assert_eq!((s.selected, s.rows.len(), s.accounts[0].error.as_deref()), (Some(0), 1, None));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fetch_now_during_an_auto_fetch_shows_it() {
+        let (mut s, dir) = auto_state("auto-upgrade", &[]);
+        s.accounts[0].fetching = true;
+        s.accounts[0].quiet = true;
+        s.accounts[0].error = Some("old".into());
+        s.fetch_selected();
+        let a = &s.accounts[0];
+        assert!(a.busy(), "the running fetch is now shown");
+        assert_eq!((a.status.as_str(), a.error.as_deref()), ("Checking server…", None));
+        // An automatic one never takes over a shown fetch.
+        s.auto_fetch(0);
+        assert!(s.accounts[0].busy());
+        // When it ends, its outcome shows as for any manual fetch.
+        assert!(s.fetch_done(s.accounts[0].cfg.id, Err("Login failed".into()), false));
+        assert_eq!(s.accounts[0].status, "Error");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn removing_during_an_auto_fetch_waits_for_it_to_stop() {
+        let (mut s, dir) = auto_state("auto-remove", &["two"]);
+        s.select(0);
+        let first = s.accounts[0].cfg.id;
+        s.accounts[0].fetching = true;
+        s.accounts[0].quiet = true;
+        assert_eq!(s.remove_blocked(first), None, "an automatic fetch doesn't block");
+        s.show_settings = true;
+        s.open_remove();
+        s.confirm_remove();
+        // The worker is told to stop; the account stays until it has.
+        assert!(s.accounts[0].cancel.load(Ordering::Relaxed));
+        assert!(s.remove.as_ref().is_some_and(|r| r.removing));
+        assert_eq!(s.accounts.len(), 2);
+        s.auto_fetch_due(1000.0);
+        assert_eq!(s.auto_fetch_due(1005.0).0, vec![1], "no new fetch for the account being removed");
+        // It stops: its result is dropped and the removal goes ahead.
+        s.scene = true; // the removal never touches the Keychain
+        s.fetch_done(first, Err("stopped".into()), false);
+        assert!(s.remove.is_none());
+        assert!(s.accounts.iter().all(|a| a.cfg.id != first));
+        // A late result for the removed account changes nothing.
+        assert!(!s.fetch_done(first, Ok(()), true));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    impl crate::Conn for std::io::Cursor<Vec<u8>> {}
+
+    /// A kept IMAP connection for `acct` over a stream that goes nowhere.
+    fn test_session(acct: &Account) -> crate::ImapSession {
+        crate::ImapSession {
+            s: std::io::BufReader::new(Box::new(std::io::Cursor::new(Vec::new()))),
+            tag: 1,
+            host: acct.host.clone(),
+            port: acct.port,
+            username: acct.username.clone(),
+            sent: None,
+        }
+    }
+
+    #[test]
+    fn a_kept_connection_is_given_back_only_while_still_good() {
+        let (mut s, dir) = auto_state("session-keep", &["two"]);
+        let (id, two) = (s.accounts[0].cfg.id, s.accounts[1].cfg.id);
+        let session = |s: &State| test_session(&s.accounts[0].cfg);
+        // Same sign-in, auto fetch on: kept.
+        let gen0 = s.accounts[0].signin_gen;
+        s.give_back_session(id, gen0, session(&s));
+        assert!(s.accounts[0].session.is_some());
+        // The sign-in changes: the kept one is closed, and one a fetch started before gives
+        // back is closed too.
+        let old = s.accounts[0].signin_gen;
+        s.signin_changed(id);
+        assert!(s.accounts[0].session.is_none());
+        s.give_back_session(id, old, session(&s));
+        assert!(s.accounts[0].session.is_none(), "made with the old sign-in details");
+        let gen1 = s.accounts[0].signin_gen;
+        s.give_back_session(id, gen1, session(&s));
+        assert!(s.accounts[0].session.is_some());
+        // Auto fetch off: kept connections close, and none is kept afterwards.
+        let gen2 = s.accounts[1].signin_gen;
+        s.give_back_session(two, gen2, test_session(&s.accounts[1].cfg));
+        s.toggle_auto_fetch();
+        assert!(s.accounts.iter().all(|a| a.session.is_none()));
+        s.give_back_session(id, gen1, session(&s));
+        assert!(s.accounts[0].session.is_none(), "manual fetches connect each time while off");
+        s.toggle_auto_fetch();
+        // A removed (or being removed) account keeps none.
+        s.accounts[0].cancel.store(true, Ordering::Relaxed);
+        s.give_back_session(id, gen1, session(&s));
+        assert!(s.accounts[0].session.is_none());
+        s.give_back_session(999, 0, session(&s));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn changing_the_sign_in_closes_the_kept_connection() {
+        let (mut s, dir) = auto_state("session-edit", &[]);
+        let id = s.accounts[0].cfg.id;
+        let g = s.accounts[0].signin_gen;
+        s.give_back_session(id, g, test_session(&s.accounts[0].cfg));
+        // A name-only edit keeps it.
+        s.show_settings = true;
+        s.start_edit();
+        s.edit.as_mut().unwrap().name = TextEdit::new("Renamed");
+        s.save_edit(None);
+        assert!(s.accounts[0].session.is_some());
+        // A new host closes it.
+        s.start_edit();
+        s.edit.as_mut().unwrap().host = TextEdit::new("imap.other.example");
+        s.save_edit(None);
+        assert!(s.accounts[0].session.is_none());
+        assert!(s.accounts[0].signin_gen > g);
+        // Removing the account closes it too.
+        let g = s.accounts[0].signin_gen;
+        s.give_back_session(id, g, test_session(&s.accounts[0].cfg));
+        s.scene = true; // never the Keychain
+        s.open_remove();
+        s.confirm_remove();
+        assert!(s.accounts.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn a_sign_in_change_during_a_fetch_fetches_again_when_it_ends() {
         let (mut s, _) = offline_state("edit-refetch");
@@ -3032,7 +3533,7 @@ mod tests {
         s.save_edit(None);
         assert_eq!(s.accounts[0].refetch, Some(Some("new pw".into())));
         // The running fetch fails (old settings); the queued fetch starts and clears its error.
-        s.fetch_done(id, Err("Cannot connect to imap.example.net:993".into()));
+        s.fetch_done(id, Err("Cannot connect to imap.example.net:993".into()), false);
         assert_eq!(s.accounts[0].refetch, None, "taken by the new fetch");
         assert_eq!(s.accounts[0].error, None);
         // With no fetch running, nothing is queued (it starts at once).
